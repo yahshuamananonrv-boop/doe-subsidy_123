@@ -195,3 +195,23 @@ details.raw summary { cursor: pointer; color: var(--text-2); font-size: 12.5px; 
 .spin { width: 26px; height: 26px; border: 3px solid #dfe3e8; border-top-color: var(--accent); border-radius: 50%; animation: sp 0.8s linear infinite; }
 @keyframes sp { to { transform: rotate(360deg); } }
 .hidden { display: none !important; }
+
+/* ---------- sign-in screens ---------- */
+.auth-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f4f4f1;padding:24px}
+.auth-card{width:100%;max-width:400px;background:#fff;border:1px solid #e3e3de;border-radius:12px;padding:28px 28px 22px;box-shadow:0 8px 30px rgba(0,0,0,.06)}
+.auth-card h2{margin:0 0 14px;font-size:20px}
+.auth-card label{display:block;font-size:13px;color:#555;margin:12px 0 4px}
+.auth-card input{width:100%;box-sizing:border-box}
+.auth-card .btn{margin-top:16px;justify-content:center}
+.auth-brand{margin-bottom:20px}
+.auth-brand .t1{font-weight:700;font-size:17px}
+.auth-brand .t2{color:#777;font-size:13px}
+.auth-msg{font-size:13px;margin-top:10px;min-height:0}
+.auth-msg:empty{display:none}
+.auth-msg.err{color:#b42318}
+.auth-msg.ok{color:#1f7a3f}
+.auth-msg.info{color:#335;background:#eef3fb;border-radius:6px;padding:8px 10px;margin-bottom:6px}
+.auth-links{margin-top:14px;text-align:center;font-size:13px}
+.sidefoot .who{margin-top:8px;font-size:12px;line-height:1.4}
+.sidefoot #signout{background:transparent;color:#fff;border-color:rgba(255,255,255,.35)}
+.sidefoot #signout:hover{background:rgba(255,255,255,.1)}
