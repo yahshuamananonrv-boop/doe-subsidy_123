@@ -4,6 +4,8 @@
 
 const TABS = ["dashboard", "upload", "mapping", "recon", "disc", "recv", "reports", "settings"];
 const ROLES = ["admin", "hr_admin", "site_focal"];
+// HR Administrator works across all sites but only on operational tabs (no settings, no receivables).
+const HR_TABS = ["dashboard", "upload", "mapping", "recon", "disc", "reports"];
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function cfg() {
@@ -42,7 +44,7 @@ async function caller(req) {
   const user = await r.json();
   const rows = await sb("/rest/v1/profiles?id=eq." + encodeURIComponent(user.id) + "&select=*");
   const p = rows && rows[0];
-  if (!p || !p.active || !["admin", "hr_admin"].includes(p.role)) throw httpErr(403, "Only an active Administrator can do this.");
+  if (!p || !p.active || p.role !== "admin") throw httpErr(403, "Only an active System Administrator can do this.");
   return p;
 }
 
@@ -68,6 +70,8 @@ async function cleanProfile(b, isNew) {
   }
   const role = out.role;
   if (role && role !== "site_focal") out.site = null;
+  if (role === "hr_admin" && out.tabs) out.tabs = out.tabs.filter((t) => HR_TABS.includes(t));
+  if (role === "admin") out.tabs = [];
   if (role === "site_focal" || (isNew && !role)) {
     if (!out.site) throw httpErr(400, "A Site Focal must be assigned to a site.");
   }
