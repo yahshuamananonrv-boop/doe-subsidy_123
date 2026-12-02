@@ -21,6 +21,7 @@
   const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } };
 
   const ICON = {
+    users: '<path d="M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5c-1.66 0-3 1.34-3 3s1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5C6.34 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z"/>',
     dashboard: '<path d="M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z"/>',
     upload: '<path d="M5 20h14v-2H5v2zm7-18l-6 6h4v6h4V8h4l-6-6z"/>',
     mapping: '<path d="M4 6h7v2H4V6zm0 5h7v2H4v-2zm0 5h7v2H4v-2zm9-10l5 3-5 3V6zm0 8l5 3-5 3v-6z"/>',
@@ -52,7 +53,7 @@
 
   /* ======================= state ======================= */
   const S = {
-    conn: null, store: null, demo: false, ro: false, canAdmin: true, me: { id: null, name: "" }, names: {},
+    conn: null, store: null, demo: false, ro: false, canAdmin: true, me: { id: null, name: "" }, names: {}, profile: null, isAdmin: true, fileSite: {},
     files: [], staged: [], mappings: {}, stations: [], settings: JSON.parse(JSON.stringify(R.DEFAULT_SETTINGS)),
     ov: { matches: [], unmatches: [], notes: [], resolved: [] }, audit: [], receipts: [], approvals: [], finals: [],
     site: [], lb: [], cov: { site: {}, lb: {} }, result: null,
@@ -104,6 +105,8 @@
     if (code === "invalid_argument" && S.store.mode === "shared") { S.ro = true; toast("Your access to this app is view-only — changes cannot be saved.", "err"); render(); }
     else if (code === "quota_exceeded") toast("Storage is full: " + (e.message || "") + " Export a backup and remove old periods.", "err");
     else if (code === "revoked") toast("Access to shared storage was withdrawn.", "err");
+    else if (code === "forbidden") toast((e && e.message) || "You don't have permission to do this.", "err");
+    else if (code === "signed_out") { toast("Your session has ended. Please sign in again.", "err"); setTimeout(() => location.reload(), 1500); }
     else toast("Could not save: " + ((e && e.message) || e), "err");
   }
   async function put(col, id, obj) { try { await S.store.put(col, id, obj); return true; } catch (e) { storeErr(e); return false; } }
@@ -120,6 +123,61 @@
   }
   function clean(o) { const x = Object.assign({}, o); Object.keys(x).forEach((k) => x[k] === undefined && delete x[k]); return x; }
 
+  /* ---------- site tags (secure cloud mode) ---------- */
+  const isFocal = () => !!(S.profile && !S.isAdmin);
+  function stationByValue(v) {
+    if (v == null || v === "") return null;
+    const t = String(v).trim();
+    const st = S.stations.find((s) => (s.code && s.code.toUpperCase() === t.toUpperCase()) || (s.siteNumber != null && String(s.siteNumber) === t));
+    if (st) return st.code;
+    return /^\d{2}SH\d{3}$/i.test(t) ? t.toUpperCase() : null;
+  }
+  /** Station code a file belongs to, from its name, report header or station column; null if unknown. */
+  function fileStation(f, rows) {
+    rows = rows || f.rows || [];
+    const m = S.mappings[mapKey(f)] || null;
+    const sm = m && m.station;
+    if (f.side === "lb") {
+      const c = R.stationFromFileName(f.name) || ((/(?:^|[^0-9A-Z])(\d{2}SH\d{3})(?![0-9])/i.exec(f.name || "") || [])[1] || "").toUpperCase(); if (c) return c;
+      if (sm && sm.col != null) for (const r of rows.slice(0, 50)) { const x = stationByValue(r.c && r.c[sm.col]); if (x) return x; }
+      return null;
+    }
+    const meta = f.meta || {};
+    let v = sm && sm.meta ? meta[sm.meta] : null;
+    if (v == null) { const k = Object.keys(meta).find((k) => /site\s*(number|no\.?|#)/i.test(k)); if (k) v = meta[k]; }
+    let x = stationByValue(v);
+    if (!x && sm && sm.col != null) for (const r of rows.slice(0, 50)) { x = stationByValue(r.c && r.c[sm.col]); if (x) break; }
+    return x;
+  }
+  /** Site tag for a record. Site Focals can only ever write their own site (the database enforces this too). */
+  function siteFor(col, id, obj) {
+    obj = obj || {};
+    if (col === "settings" || col === "mappings") return "*";
+    if (isFocal()) return S.profile.site;
+    if (col === "stations") return obj.code || "unassigned";
+    if (col === "files") return S.fileSite[id] || fileStation(obj) || "unassigned";
+    if (col === "chunks") return S.fileSite[obj.fileId] || "unassigned";
+    if (obj.station) return obj.station;
+    if (obj.itemId && S.result) { const it = S.result.items.find((i) => i.id === obj.itemId); if (it && it.station) return it.station; }
+    const r = (obj.siteKey && S.site.find((x) => x.key === obj.siteKey)) || (obj.lbKey && S.lb.find((x) => x.key === obj.lbKey));
+    return (r && r.station) || "unassigned";
+  }
+  /** Admin: files saved before their station was known get re-tagged once it is. */
+  async function retagFiles() {
+    if (!S.profile || !S.isAdmin || S.store.mode !== "cloud") return;
+    for (const f of S.files) {
+      if (S.fileSite[f.id] && S.fileSite[f.id] !== "unassigned") continue;
+      const st = fileStation(f); if (!st) continue;
+      S.fileSite[f.id] = st;
+      const chunks = chunkRows(f.rows);
+      let ok = true;
+      for (let i = 0; i < chunks.length && ok; i++) ok = await put("chunks", f.id + "_" + i, { fileId: f.id, idx: i, rows: chunks[i] });
+      const meta = Object.assign({}, f); ["rows", "incomplete", "_norm", "_missing", "_site", "id"].forEach((k) => delete meta[k]);
+      if (ok) ok = await put("files", f.id, clean(meta));
+      if (ok) await audit("FILE_SITE_TAGGED", f.name + " assigned to site " + st + " (station identified after upload).", f.id);
+    }
+  }
+
   async function loadAll() {
     const st = S.store;
     const cols = ["files", "chunks", "mappings", "stations", "settings", "matches", "unmatches", "notes", "resolved", "audit", "receipts", "approvals", "finals"];
@@ -127,6 +185,7 @@
     const D = {}; cols.forEach((c, i) => (D[c] = res[i]));
     const chunksBy = {};
     for (const c of D.chunks) (chunksBy[c.fileId] = chunksBy[c.fileId] || []).push(c);
+    S.fileSite = {}; for (const f of D.files) if (f._site) S.fileSite[f.id] = f._site;
     S.files = D.files.map((f) => {
       const cs = (chunksBy[f.id] || []).sort((a, b) => a.idx - b.idx);
       const rows = [].concat(...cs.map((c) => c.rows || []));
@@ -172,6 +231,7 @@
     const { siteIds, lbCodes } = rawStationValues();
     const links = R.proposeStationLinks(siteIds, lbCodes, { stations: S.stations });
     for (const l of links) {
+      if (isFocal() && l.code !== S.profile.site) continue;
       const existing = S.stations.find((s) => s.code === l.code);
       const rec = existing ? Object.assign({}, existing, { siteNumber: l.siteNumber }) : { id: safeId("st_" + l.code), code: l.code, siteNumber: l.siteNumber, name: "" };
       const siteFile = S.files.find((f) => f.side === "site" && Object.values(f.meta || {}).map(String).includes(String(l.siteNumber)));
@@ -284,33 +344,42 @@
   const VIEWS = [
     ["dashboard", "Dashboard", "dashboard"], ["upload", "Upload Reports", "upload"], ["mapping", "Data Mapping", "mapping"],
     ["recon", "Reconciliation", "recon"], ["disc", "Discrepancy Monitoring", "disc"], ["recv", "Receivables Monitoring", "recv"],
-    ["reports", "Reports", "reports"], ["settings", "Settings", "settings"]
+    ["reports", "Reports", "reports"], ["settings", "Settings", "settings"], ["users", "User Management", "users"]
   ];
+  function canView(k) {
+    if (!S.profile) return k !== "users";
+    if (S.isAdmin) return true;
+    return k !== "users" && (S.profile.tabs || []).includes(k);
+  }
+  const navViews = () => VIEWS.filter((v) => canView(v[0]));
   function shell() {
     const exc = S.result ? S.result.items.filter((i) => i.status !== ST.MATCHED && !i.flags.timing && !i.resolved).length : 0;
-    const mode = S.demo ? '<span class="dot demo"></span>Demo mode (not saved)' : S.store.mode === "shared" ? '<span class="dot on"></span>Shared team storage' : S.store.mode === "local" ? '<span class="dot local"></span>Saved in this browser' : '<span class="dot"></span>Memory only';
+    const mode = S.demo ? '<span class="dot demo"></span>Demo mode (not saved)' : S.store.mode === "cloud" ? '<span class="dot on"></span>Secure cloud storage' : S.store.mode === "shared" ? '<span class="dot on"></span>Shared team storage' : S.store.mode === "local" ? '<span class="dot local"></span>Saved in this browser' : '<span class="dot"></span>Memory only';
     const periods = Array.from(new Set((S.result ? S.result.items : []).map((i) => i.period))).sort().reverse();
-    const stations = Array.from(new Set((S.result ? S.result.items : []).map((i) => i.station).concat(S.stations.map((s) => s.code)))).sort();
+    const stations = isFocal() ? [S.profile.site] : Array.from(new Set((S.result ? S.result.items : []).map((i) => i.station).concat(S.stations.map((s) => s.code)))).sort();
+    if (isFocal()) S.filter.station = S.profile.site;
     $("#app").innerHTML =
       '<div class="app"><aside class="sidebar"><div class="brandbox"><div class="t1">DOE Subsidy Recon</div><div class="t2">Site Report vs LandBank · ₱' + N(R.rateFor(S.settings, null), 2) + '/L</div></div><nav class="nav">' +
-      VIEWS.map(([k, label, i]) => '<a href="#' + k + '" class="' + (S.view === k ? "active" : "") + '" data-nav="' + k + '">' + ic(i) + esc(label) + (k === "disc" && exc ? '<span class="badge">' + exc + "</span>" : "") + "</a>").join("") +
-      '</nav><div class="sidefoot"><div class="mode">' + mode + "</div>" + (S.ro ? '<div style="margin-top:6px">View-only access</div>' : "") + '<div style="margin-top:6px">' + esc(S.store.mode === "shared" ? (S.names[S.me.id] || "Signed in") : (S.me.name || "Set your name in Settings")) + "</div></div></aside>" +
+      navViews().map(([k, label, i]) => '<a href="#' + k + '" class="' + (S.view === k ? "active" : "") + '" data-nav="' + k + '">' + ic(i) + esc(label) + (k === "disc" && exc ? '<span class="badge">' + exc + "</span>" : "") + "</a>").join("") +
+      '</nav><div class="sidefoot"><div class="mode">' + mode + "</div>" + (S.ro ? '<div style="margin-top:6px">View-only access</div>' : "") + (S.profile ? '<div class="who"><b>' + esc(S.profile.full_name || S.profile.email) + "</b><br>" + esc(window.Auth.roleLabel(S.profile.role)) + (S.profile.site ? " · " + esc(stationLabel(S.profile.site)) : " · All sites") + '</div><button class="btn sm" id="signout" style="margin-top:8px;width:100%">Sign out</button>' : '<div style="margin-top:6px">' + esc(S.store.mode === "shared" ? (S.names[S.me.id] || "Signed in") : (S.me.name || "Set your name in Settings")) + "</div>") + "</div></aside>" +
       '<div class="main"><div class="topbar"><h1 id="vt"></h1><div class="spacer"></div>' +
-      '<label class="f">Station <select id="f-station"><option value="">All stations</option>' + stations.map((s) => '<option value="' + esc(s) + '"' + (S.filter.station === s ? " selected" : "") + ">" + esc(stationLabel(s)) + "</option>").join("") + "</select></label>" +
+      '<label class="f">Station <select id="f-station"' + (isFocal() ? " disabled" : "") + '>' + (isFocal() ? "" : '<option value="">All stations</option>') + stations.map((s) => '<option value="' + esc(s) + '"' + (S.filter.station === s ? " selected" : "") + ">" + esc(stationLabel(s)) + "</option>").join("") + "</select></label>" +
       '<label class="f">Period <select id="f-period"><option value="">All periods</option>' + periods.map((p) => '<option value="' + p + '"' + (S.filter.period === p ? " selected" : "") + ">" + monthName(p) + "</option>").join("") + "</select></label>" +
-      (S.store.mode === "shared" && !S.demo ? '<button class="btn sm" id="refresh" title="Reload changes made by your team">Refresh</button>' : "") +
+      ((S.store.mode === "shared" || S.store.mode === "cloud") && !S.demo ? '<button class="btn sm" id="refresh" title="Reload changes made by your team">Refresh</button>' : "") +
       '</div><div class="content" id="view"></div></div></div><div class="toasts" id="toasts"></div>';
     $$("[data-nav]").forEach((a) => a.addEventListener("click", (e) => { e.preventDefault(); go(a.dataset.nav); }));
     $("#f-station").addEventListener("change", (e) => { S.filter.station = e.target.value; S.rc.page = 0; render(); });
     $("#f-period").addEventListener("change", (e) => { S.filter.period = e.target.value; S.rc.page = 0; render(); });
     const rf = $("#refresh"); if (rf) rf.addEventListener("click", async () => { rf.disabled = true; await loadAll(); recompute(); render(); toast("Reloaded latest data."); });
+    const so = $("#signout"); if (so) so.addEventListener("click", async () => { so.disabled = true; await window.Auth.signOut(); location.hash = ""; location.reload(); });
   }
   function go(v) { S.view = v; try { history.replaceState(null, "", "#" + v); } catch (e) { location.hash = v; } render(); window.scrollTo(0, 0); }
   function render() {
     const keepToasts = $("#toasts") ? Array.from($("#toasts").children) : [];
     shell();
     keepToasts.forEach((t) => $("#toasts").appendChild(t));
-    const V = { dashboard: vDashboard, upload: vUpload, mapping: vMapping, recon: vRecon, disc: vDisc, recv: vRecv, reports: vReports, settings: vSettings }[S.view] || vDashboard;
+    if (!canView(S.view)) { const nv = navViews(); S.view = nv.length ? nv[0][0] : "dashboard"; try { history.replaceState(null, "", "#" + S.view); } catch (e) { /* ignore */ } }
+    const V = { dashboard: vDashboard, upload: vUpload, mapping: vMapping, recon: vRecon, disc: vDisc, recv: vRecv, reports: vReports, settings: vSettings, users: vUsers }[S.view] || vDashboard;
     const title = (VIEWS.find((x) => x[0] === S.view) || VIEWS[0])[1];
     $("#vt").textContent = title;
     const el = $("#view");
@@ -587,6 +656,15 @@
     const show = () => { if (!prog) return; prog.classList.remove("hidden"); prog.innerHTML = '<div class="progress" style="margin-bottom:10px"><div style="width:' + Math.round((k / steps.length) * 100) + '%"></div></div><div class="steps">' + steps.map((s, i) => '<div class="step ' + (i < k ? "done" : i === k ? "run" : "") + '"><span class="b">' + (i < k ? "✓" : i + 1) + "</span>" + esc(s) + "</div>").join("") + "</div>"; };
     show();
     for (const f of list) {
+      if (S.store.mode === "cloud") {
+        const stn = fileStation(f);
+        if (isFocal() && stn && stn !== S.profile.site) {
+          toast(f.name + " is for station " + stationLabel(stn) + ", not your site (" + stationLabel(S.profile.site) + "). It was not saved.", "err");
+          await audit("UPLOAD_BLOCKED", "Blocked upload of " + f.name + ": file is for station " + stn + ", user is assigned to " + S.profile.site + ".", f.id);
+          S.staged = S.staged.filter((x) => x.id !== f.id); k++; show(); continue;
+        }
+        S.fileSite[f.id] = isFocal() ? S.profile.site : (stn || "unassigned");
+      }
       const key = mapKey(f);
       if (!S.mappings[key]) { const m = R.autoMap(f.headers, f.meta, f.side); S.mappings[key] = m; await put("mappings", key, { side: f.side, headers: f.headers, map: m }); await audit("MAPPING_AUTO", "Auto-detected column mapping for " + (f.side === "site" ? "Site Report" : "LandBank") + " layout (" + f.headers.length + " columns) from " + f.name, key); }
       const chunks = chunkRows(f.rows);
@@ -601,7 +679,7 @@
       await audit("FILE_UPLOAD", "Uploaded " + (f.side === "site" ? "Site Report" : "LandBank Report") + " " + f.name + " — " + f.rowCount + " rows, sheet \"" + f.sheet + "\"" + (f.encrypted ? ", password-protected original" : "") + ". SHA-256 " + f.hash.slice(0, 16) + "…", f.id);
       k++; show(); await tick();
     }
-    await autoLinkStations(); k++; show(); await tick();
+    await autoLinkStations(); await retagFiles(); k++; show(); await tick();
     await runWithProgress(true, () => { k = steps.length - 3; show(); }, (n) => { k = steps.length - 3 + n; show(); });
     if (!silent) toast("Reconciliation updated.", "ok");
   }
@@ -751,7 +829,7 @@
       '<div class="card"><div class="hd" style="flex-wrap:wrap;gap:8px"><input type="search" id="rc-q" placeholder="Search invoice, LBP ref, plate, remark…" value="' + esc(rc.q) + '" style="width:260px">' +
       '<select id="rc-st">' + FILTERS.map(([v, l]) => '<option value="' + v + '"' + (rc.status === v ? " selected" : "") + ">" + esc(l) + "</option>").join("") + "</select>" +
       '<label class="small muted">From <input type="date" id="rc-from" value="' + rc.from + '"></label><label class="small muted">To <input type="date" id="rc-to" value="' + rc.to + '"></label>' +
-      '<span class="grow"></span><button class="btn" id="rc-match"' + (canMatch ? "" : " disabled") + ' title="Select one Site-only and one LandBank-only row">Match selected</button><button class="btn" id="rc-xl">' + ic("dl") + 'Export to Excel</button><button class="btn primary" id="rc-final">' + ic("lock") + "Finalize…</button></div>" +
+      '<span class="grow"></span><button class="btn" id="rc-match"' + (canMatch ? "" : " disabled") + ' title="Select one Site-only and one LandBank-only row">Match selected</button><button class="btn" id="rc-xl">' + ic("dl") + 'Export to Excel</button>' + (isFocal() ? "" : '<button class="btn primary" id="rc-final">' + ic("lock") + "Finalize…</button>") + "</div>" +
       '<div class="tbl-wrap" style="max-height:68vh"><table class="t"><thead><tr><th></th>' + sortTh("date", "Transaction Date") + sortTh("inv", "Invoice / Voucher No.") + '<th class="n">Site Liters</th><th class="n">LandBank Liters</th>' + sortTh("site", "Site Subsidy", "n") + sortTh("lb", "LandBank Amount", "n") + sortTh("var", "Variance", "n") + sortTh("status", "Status") + "<th>Remarks</th></tr></thead><tbody>" +
       (view.length ? view.map((it) => {
         const single = !(it.site && it.lb);
@@ -773,7 +851,7 @@
     $$("[data-sel]", el).forEach((cb) => cb.addEventListener("change", () => { if (cb.checked) rc.sel.add(cb.dataset.sel); else rc.sel.delete(cb.dataset.sel); render(); }));
     $("#rc-match", el).addEventListener("click", () => { const s = selItems.find((i) => i.site), l = selItems.find((i) => i.lb); manualMatch(s.site, l.lb); });
     $("#rc-xl", el).addEventListener("click", () => exportReport("summary", items));
-    $("#rc-final", el).addEventListener("click", finalizeFlow);
+    const rcf = $("#rc-final", el); if (rcf) rcf.addEventListener("click", finalizeFlow);
     const ro = $("#reopen", el); if (ro) ro.addEventListener("click", () => reopenFlow(fin));
   }
 
@@ -1443,7 +1521,7 @@
 
   /* ======================= SETTINGS ======================= */
   function vSettings(el) {
-    const tabs = [["rate", "Subsidy rate"], ["match", "Matching rules"], ["stations", "Stations & passwords"], ["user", "User"], ["audit", "Audit trail"], ["data", "Data & backup"]];
+    const tabs = [["rate", "Subsidy rate"], ["match", "Matching rules"], ["stations", "Stations & passwords"], ["user", S.profile ? "My account" : "User"], ["audit", S.profile ? "Activity log" : "Audit trail"], ["data", "Data & backup"]];
     el.innerHTML = '<div class="tabs">' + tabs.map(([k, l]) => '<button data-t="' + k + '" class="' + (S.setTab === k ? "on" : "") + '">' + l + "</button>").join("") + '</div><div id="st-body"></div>';
     $$("[data-t]", el).forEach((b) => b.addEventListener("click", () => { S.setTab = b.dataset.t; render(); }));
     const body = $("#st-body", el);
@@ -1516,13 +1594,20 @@
     });
   }
   function sUser(el) {
+    if (S.profile) {
+      const p = S.profile;
+      el.innerHTML = '<div class="card" style="max-width:640px"><div class="hd"><h3>My account</h3></div><div class="bd"><dl class="kv"><dt>Name</dt><dd>' + esc(p.full_name || "") + "</dd><dt>Email</dt><dd>" + esc(p.email) + "</dd><dt>Role</dt><dd>" + esc(window.Auth.roleLabel(p.role)) + "</dd><dt>Site</dt><dd>" + (p.site ? esc(stationLabel(p.site)) : "All sites") + '</dd></dl><p class="small muted">Every change you make is recorded in the activity log under your account. Your name, role and site are managed by an administrator.</p><div class="row end"><button class="btn" id="u-pw">Change password</button></div></div></div>';
+      $("#u-pw", el).addEventListener("click", changePasswordDialog);
+      return;
+    }
     if (S.store.mode === "shared" && !S.demo) { el.innerHTML = '<div class="card" style="max-width:640px"><div class="bd small">You are signed in as <b>' + esc(S.names[S.me.id] || "your claude.ai account") + "</b>. Every change is recorded in the audit trail under your account with a timestamp.</div></div>"; return; }
     el.innerHTML = '<div class="card" style="max-width:640px"><div class="hd"><h3>Your name for the audit trail</h3></div><div class="bd"><div class="form"><label>Name</label><input type="text" id="u-name" value="' + esc(S.me.name) + '" placeholder="e.g. J. Dela Cruz – Accounting"></div><p class="small muted">Stored in this browser and written on every change you make.</p><div class="row end"><button class="btn primary" id="u-save">Save</button></div></div></div>';
     $("#u-save", el).addEventListener("click", () => { S.me.name = $("#u-name", el).value.trim(); lsSet("doeRecon.userName", S.me.name); render(); toast("Saved."); });
   }
   function sAudit(el) {
     const q = (S.auditQ || "").toLowerCase();
-    const list = S.audit.slice().reverse().filter((a) => !q || (a.action + " " + a.details + " " + who(a)).toLowerCase().includes(q));
+    const AF = S.auditF || (S.auditF = { action: "", site: "", from: "", to: "" });
+    const list = S.audit.slice().reverse().filter((a) => (!q || (a.action + " " + a.details + " " + who(a) + " " + (a.userEmail || "")).toLowerCase().includes(q)) && (!AF.action || a.action === AF.action) && (!AF.site || a.site === AF.site) && (!AF.from || (a.ts || "") >= AF.from) && (!AF.to || (a.ts || "").slice(0, 10) <= AF.to));
     el.innerHTML = '<div class="card"><div class="hd"><input type="search" id="au-q" placeholder="Search audit trail…" value="' + esc(S.auditQ || "") + '" style="width:280px"><span class="sub">' + N(S.audit.length) + ' entries · append-only</span><span class="grow"></span><button class="btn sm" id="au-xl">' + ic("dl") + 'Export</button></div><div class="bd flush"><div class="tbl-wrap" style="max-height:70vh"><table class="t"><thead><tr><th>Timestamp</th><th>User</th><th>Action</th><th>Details</th></tr></thead><tbody>' +
       (list.length ? list.slice(0, 500).map((a) => '<tr><td class="small" style="white-space:nowrap">' + fmtTs(a.ts) + '</td><td class="small">' + esc(who(a)) + '</td><td><span class="chip neutral">' + esc(a.action) + '</span></td><td class="small">' + esc(a.details) + "</td></tr>").join("") : '<tr><td colspan="4"><div class="empty small">No entries.</div></td></tr>') + "</tbody></table></div></div></div>";
     let t; $("#au-q", el).addEventListener("input", (e) => { clearTimeout(t); t = setTimeout(() => { S.auditQ = e.target.value; render(); const i = $("#au-q"); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }, 250); });
@@ -1537,7 +1622,7 @@
     el.innerHTML = '<div class="grid g2"><div class="card"><div class="hd"><h3>Storage</h3></div><div class="bd small">' +
       (S.demo ? "Demo mode — data lives in memory only." : S.store.mode === "shared" ? "Data is kept in this app's shared database: everyone you share the app with sees the same uploads, matches, notes and receivables. Original files' rows are stored exactly as uploaded." : "Data is kept in this browser's local storage (IndexedDB). Open the app from claude.ai to share it with your team.") +
       '<dl class="kv" style="margin-top:10px"><dt>Files</dt><dd>' + S.files.length + "</dd><dt>Transactions</dt><dd>" + N(S.site.length) + " site · " + N(S.lb.length) + " LandBank</dd><dt>Manual matches</dt><dd>" + S.ov.matches.length + "</dd><dt>Notes</dt><dd>" + S.ov.notes.length + "</dd><dt>Audit entries</dt><dd>" + S.audit.length + "</dd></dl></div></div>" +
-      '<div class="card"><div class="hd"><h3>Backup</h3></div><div class="bd"><p class="small muted" style="margin-top:0">A JSON backup holds every uploaded row, mapping, setting, manual action, receivable entry and the audit trail.</p><div class="row"><button class="btn" id="bk-x">' + ic("dl") + "Download backup (.json)</button>" + (S.store.mode !== "shared" && !S.demo ? '<label class="btn">Restore from backup<input type="file" id="bk-i" accept=".json" class="hidden"></label>' : "") + "</div>" +
+      '<div class="card"><div class="hd"><h3>Backup</h3></div><div class="bd"><p class="small muted" style="margin-top:0">A JSON backup holds every uploaded row, mapping, setting, manual action, receivable entry and the audit trail.</p><div class="row"><button class="btn" id="bk-x">' + ic("dl") + "Download backup (.json)</button>" + (S.store.mode !== "shared" && !S.demo && (!S.profile || S.isAdmin) ? '<label class="btn">' + (S.store.mode === "cloud" ? "Import backup from a browser" : "Restore from backup") + '<input type="file" id="bk-i" accept=".json" class="hidden"></label>' : "") + "</div>" +
       (S.store.mode === "local" && !S.demo ? '<hr style="border:none;border-top:1px solid #e3e3de;margin:16px 0"><button class="btn danger" id="bk-clear">Delete all data in this browser…</button>' : "") + "</div></div></div>";
     $("#bk-x", el).addEventListener("click", async () => {
       const cols = ["files", "chunks", "mappings", "stations", "settings", "matches", "unmatches", "notes", "resolved", "audit", "receipts", "approvals", "finals"];
@@ -1552,7 +1637,8 @@
         const j = JSON.parse(await f.text()); if (j.app !== "doe-subsidy-recon") throw new Error("Not a backup from this app.");
         const ok = await confirmBox("Restore backup?", "<p>Data from " + esc(j.exportedAt) + " will be merged into this browser's storage (records with the same ID are replaced).</p>", "Restore");
         if (!ok) return;
-        for (const [c, arr] of Object.entries(j.data)) for (const d of arr) { const x = Object.assign({}, d); const id = x.id; delete x.id; delete x._k; await S.store.put(c, id, x); }
+        if (S.store.mode === "cloud") await importToCloud(j);
+        else for (const [c, arr] of Object.entries(j.data)) for (const d of arr) { const x = Object.assign({}, d); const id = x.id; delete x.id; delete x._k; await S.store.put(c, id, x); }
         await audit("RESTORE", "Restored backup exported " + j.exportedAt);
         await loadAll(); recompute(); render(); toast("Backup restored.", "ok");
       } catch (e) { toast("Restore failed: " + e.message, "err"); }
@@ -1596,16 +1682,174 @@
   /* ======================= boot ======================= */
   async function boot() {
     $("#app").innerHTML = '<div class="loading"><div class="spin"></div><div id="ld">Loading…</div></div>';
-    S.conn = await window.ReconStore.connect((m) => { const l = $("#ld"); if (l) l.textContent = m; });
-    S.store = S.conn.store; S.ro = !S.conn.canWrite; S.canAdmin = S.conn.canAdmin; S.me = { id: S.conn.userId, name: lsGet("doeRecon.userName", "") };
+    let cloud = null;
+    if (window.Auth) { try { cloud = await window.Auth.start($("#app")); } catch (e) { console.error(e); } }
+    if (cloud) {
+      const p = cloud.profile;
+      S.profile = p; S.isAdmin = window.Auth.isAdmin(p);
+      $("#app").innerHTML = '<div class="loading"><div class="spin"></div><div id="ld">Loading your data…</div></div>';
+      S.conn = { store: window.ReconStore.makeCloud(window.Auth, siteFor), user: null, userId: p.id, canWrite: true, canAdmin: S.isAdmin, cloud: true };
+      S.store = S.conn.store; S.ro = false; S.canAdmin = S.isAdmin; S.me = { id: p.id, name: p.full_name || p.email };
+      if (!S.isAdmin) S.filter.station = p.site;
+      watchAccount();
+    } else {
+      S.conn = await window.ReconStore.connect((m) => { const l = $("#ld"); if (l) l.textContent = m; });
+      S.store = S.conn.store; S.ro = !S.conn.canWrite; S.canAdmin = S.conn.canAdmin; S.me = { id: S.conn.userId, name: lsGet("doeRecon.userName", "") };
+    }
     try { await loadAll(); } catch (e) { console.error(e); toast("Could not load saved data: " + e.message, "err"); }
     recompute();
+    if (cloud && S.isAdmin) { try { await retagFiles(); } catch (e) { console.warn(e); } }
     const h = (location.hash || "").slice(1);
     if (VIEWS.some((v) => v[0] === h)) S.view = h;
     render();
     if (S.conn.memoryOnly) toast("Browser storage is unavailable — data will be lost when you close this page.", "err");
     window.addEventListener("hashchange", () => { const v = location.hash.slice(1); if (VIEWS.some((x) => x[0] === v) && v !== S.view) { S.view = v; render(); } });
   }
+  /* ======================= secure cloud: account, users, import ======================= */
+  /** Re-check the signed-in account every 2 minutes and on focus: deactivation or a role/site change ends the session view. */
+  function watchAccount() {
+    let last = 0;
+    const check = async () => {
+      if (Date.now() - last < 20000) return; last = Date.now();
+      try {
+        const r = await window.Auth.rest("profiles?id=eq." + encodeURIComponent(S.profile.id) + "&select=active,role,site,tabs");
+        const p = r.data && r.data[0];
+        const changed = !p || !p.active || p.role !== S.profile.role || p.site !== S.profile.site || JSON.stringify(p.tabs || []) !== JSON.stringify(S.profile.tabs || []);
+        if (changed) {
+          document.body.innerHTML = '<div class="auth-wrap"><div class="auth-card"><h2>Your access has changed</h2><p>' + (!p || !p.active ? "Your account has been deactivated." : "An administrator changed your role, site or tab access.") + '</p><button class="btn primary" style="width:100%" onclick="location.reload()">Continue</button></div></div>';
+          if (!p || !p.active) await window.Auth.signOut(true);
+        }
+      } catch (e) { if (e.code === "signed_out") location.reload(); }
+    };
+    setInterval(check, 120000);
+    window.addEventListener("focus", check);
+  }
+  function changePasswordDialog() {
+    const m = modal('<div class="mh"><h3>Change password</h3></div><div class="mb"><div class="form"><label>New password</label><input type="password" id="pw1" autocomplete="new-password"><label>Confirm</label><input type="password" id="pw2" autocomplete="new-password"></div><p class="small muted">At least 10 characters, with letters and numbers.</p></div><div class="mf"><button class="btn" data-close>Cancel</button><button class="btn primary" id="pw-ok">Save</button></div>');
+    $("#pw-ok", m.el).addEventListener("click", async () => {
+      const a = $("#pw1", m.el).value, b = $("#pw2", m.el).value;
+      if (a.length < 10 || !/[A-Za-z]/.test(a) || !/\d/.test(a)) return toast("Use at least 10 characters with letters and numbers.", "err");
+      if (a !== b) return toast("The two passwords don't match.", "err");
+      try { await window.Auth.changePassword(a); m.close(); toast("Password changed.", "ok"); } catch (e) { toast("Could not change password: " + e.message, "err"); }
+    });
+  }
+  /** Import a backup downloaded from a browser copy of the app into the secure database, tagging each record's site. */
+  async function importToCloud(j) {
+    const D = j.data || {};
+    const status = (t) => toast(t);
+    for (const s of D.stations || []) if (!S.stations.some((x) => x.code === s.code)) S.stations.push({ id: s.id, code: s.code, siteNumber: s.siteNumber, name: s.name || "" });
+    for (const m of D.mappings || []) if (!S.mappings[m.id]) S.mappings[m.id] = m.map;
+    const rowsBy = {}; for (const c of D.chunks || []) (rowsBy[c.fileId] = rowsBy[c.fileId] || []).push(...(c.rows || []));
+    for (const f of D.files || []) S.fileSite[f.id] = fileStation(f, rowsBy[f.id]) || "unassigned";
+    const strip = (d) => { const x = Object.assign({}, d); const id = x.id; delete x.id; delete x._k; delete x._site; return [id, x]; };
+    const phase1 = ["stations", "settings", "mappings", "files", "chunks"];
+    for (const c of phase1) if ((D[c] || []).length) { status("Importing " + c + " (" + D[c].length + ")…"); await S.store.putMany(c, D[c].map(strip)); }
+    await loadAll(); recompute();
+    for (const c of ["matches", "unmatches", "notes", "resolved", "receipts", "approvals", "finals"]) if ((D[c] || []).length) { status("Importing " + c + " (" + D[c].length + ")…"); await S.store.putMany(c, D[c].map(strip)); }
+    if ((D.audit || []).length) {
+      status("Importing " + D.audit.length + " audit entries…");
+      await S.store.putMany("audit", D.audit.map((a) => ({ action: a.action, details: "[Imported from browser backup — originally " + (a.ts || "?") + " by " + (a.userName || a.userId || "unknown") + "] " + (a.details || ""), ref: a.ref || "" })));
+    }
+    const un = Object.values(S.fileSite).filter((v) => v === "unassigned").length;
+    if (un) toast(un + " imported file(s) have no identifiable station yet — link stations in Settings → Stations, then reload to assign them.", "err");
+  }
+
+  function vUsers(el) {
+    if (!S.profile || !S.isAdmin) { el.innerHTML = '<div class="banner err">Administrators only.</div>'; return; }
+    el.innerHTML = '<div class="card"><div class="bd"><div class="loading" style="min-height:120px"><div class="spin"></div><div>Loading users…</div></div></div></div>';
+    window.Auth.admin("list").then((d) => { S.um = Object.assign({ q: "", role: "", site: "", status: "" }, S.um || {}); S.umData = d; drawUsers(el); })
+      .catch((e) => { el.innerHTML = '<div class="banner err">Could not load users: ' + esc(e.message) + "</div>"; });
+  }
+  function userStatus(u) { return !u.active ? "Inactive" : !u.confirmed ? "Invited" : "Active"; }
+  function siteName(code) { const s = (S.umData && S.umData.sites || []).find((x) => x.code === code); return s ? s.name + " (" + s.code + ")" : code || ""; }
+  function drawUsers(el) {
+    const d = S.umData, F = S.um, A = window.Auth;
+    const tabName = (k) => (A.TABS.find((t) => t[0] === k) || [k, k])[1];
+    const list = d.users.filter((u) => (!F.q || (u.full_name + " " + u.email).toLowerCase().includes(F.q.toLowerCase())) && (!F.role || u.role === F.role) && (!F.site || u.site === F.site) && (!F.status || userStatus(u) === F.status));
+    const cnt = (st) => d.users.filter((u) => userStatus(u) === st).length;
+    el.innerHTML = '<div class="grid g4" style="margin-bottom:16px"><div class="card kpi"><div class="lb">Users</div><div class="v">' + d.users.length + '</div></div><div class="card kpi"><div class="lb">Active</div><div class="v">' + cnt("Active") + '</div></div><div class="card kpi"><div class="lb">Invited (not yet signed in)</div><div class="v">' + cnt("Invited") + '</div></div><div class="card kpi"><div class="lb">Inactive</div><div class="v">' + cnt("Inactive") + "</div></div></div>" +
+      '<div class="card gap16"><div class="hd"><input type="search" id="um-q" placeholder="Search name or email…" value="' + esc(F.q) + '" style="width:220px">' +
+      '<select id="um-role"><option value="">All roles</option>' + ["admin", "hr_admin", "site_focal"].map((r) => '<option value="' + r + '"' + (F.role === r ? " selected" : "") + ">" + A.roleLabel(r) + "</option>").join("") + "</select>" +
+      '<select id="um-site"><option value="">All sites</option>' + d.sites.map((s) => '<option value="' + esc(s.code) + '"' + (F.site === s.code ? " selected" : "") + ">" + esc(s.name) + "</option>").join("") + "</select>" +
+      '<select id="um-status"><option value="">Any status</option>' + ["Active", "Invited", "Inactive"].map((x) => "<option" + (F.status === x ? " selected" : "") + ">" + x + "</option>").join("") + "</select>" +
+      '<span class="grow"></span><button class="btn primary" id="um-add">Add user</button></div><div class="bd flush"><div class="tbl-wrap"><table class="t"><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Assigned site</th><th>Tab access</th><th>Status</th><th>Last sign-in</th><th></th></tr></thead><tbody>' +
+      (list.length ? list.map((u) => {
+        const st = userStatus(u), me = u.id === S.profile.id;
+        return "<tr><td><b>" + esc(u.full_name || "—") + "</b>" + (me ? ' <span class="tag">you</span>' : "") + '</td><td class="small">' + esc(u.email) + "</td><td>" + esc(A.roleLabel(u.role)) + '</td><td class="small">' + (u.role === "site_focal" ? esc(siteName(u.site)) : "All sites") + '</td><td class="small">' + (u.role === "site_focal" ? esc((u.tabs || []).map(tabName).join(", ") || "None") : "All tabs") + '</td><td><span class="chip ' + (st === "Active" ? "good" : st === "Invited" ? "warn" : "neutral") + '">' + st + '</span></td><td class="small">' + (u.last_login ? fmtTs(u.last_login) : "Never") + '</td><td class="row" style="flex-wrap:nowrap"><button class="btn sm" data-ued="' + u.id + '">Edit</button>' +
+          (me ? "" : '<button class="btn sm" data-uact="' + u.id + '">' + (u.active ? "Deactivate" : "Activate") + "</button>") +
+          '<button class="btn sm ghost" data-ulink="' + u.id + '">' + (st === "Invited" ? "Invite link" : "Reset link") + "</button></td></tr>";
+      }).join("") : '<tr><td colspan="8"><div class="empty small">No users match.</div></td></tr>') + "</tbody></table></div></div></div>" +
+      '<div class="card"><div class="hd"><h3>Sites</h3><span class="sub">LandBank station code = site key for access control</span><span class="grow"></span><button class="btn sm" id="um-site-add">Add site</button></div><div class="bd flush"><table class="t"><thead><tr><th>Code</th><th>Name</th><th>Site Report site no.</th><th>Status</th><th>Site Focals</th><th></th></tr></thead><tbody>' +
+      d.sites.map((s) => "<tr><td>" + esc(s.code) + "</td><td>" + esc(s.name) + "</td><td>" + esc(s.site_number || "—") + "</td><td>" + (s.active ? "Active" : "Inactive") + '</td><td class="small">' + esc(d.users.filter((u) => u.site === s.code && u.role === "site_focal").map((u) => u.full_name || u.email).join(", ") || "—") + '</td><td><button class="btn sm" data-sed="' + esc(s.code) + '">Edit</button></td></tr>').join("") + "</tbody></table></div></div>";
+    let t;
+    $("#um-q", el).addEventListener("input", (e) => { clearTimeout(t); t = setTimeout(() => { F.q = e.target.value; drawUsers(el); const i = $("#um-q", el); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }, 250); });
+    [["um-role", "role"], ["um-site", "site"], ["um-status", "status"]].forEach(([id, k]) => $("#" + id, el).addEventListener("change", (e) => { F[k] = e.target.value; drawUsers(el); }));
+    const reload = async () => { S.umData = await window.Auth.admin("list"); drawUsers(el); };
+    $("#um-add", el).addEventListener("click", () => userForm(null, reload));
+    $$("[data-ued]", el).forEach((b) => b.addEventListener("click", () => userForm(d.users.find((u) => u.id === b.dataset.ued), reload)));
+    $$("[data-uact]", el).forEach((b) => b.addEventListener("click", async () => {
+      const u = d.users.find((x) => x.id === b.dataset.uact);
+      const ok = await confirmBox((u.active ? "Deactivate " : "Activate ") + (u.full_name || u.email) + "?", u.active ? "<p>The user is signed out of the data immediately: every request from their open session is refused, and they cannot sign in again until reactivated. Their past work and activity log stay.</p>" : "<p>The user will be able to sign in again with their existing password.</p>", u.active ? "Deactivate" : "Activate", { danger: u.active, reason: "Reason", reasonRequired: !!u.active });
+      if (!ok) return;
+      try { await window.Auth.admin("set_active", { id: u.id, active: !u.active, reason: ok.reason }); toast((u.active ? "Deactivated " : "Activated ") + (u.full_name || u.email) + ".", "ok"); await reload(); } catch (e) { toast(e.message, "err"); }
+    }));
+    $$("[data-ulink]", el).forEach((b) => b.addEventListener("click", async () => {
+      const u = d.users.find((x) => x.id === b.dataset.ulink), inv = userStatus(u) === "Invited";
+      try { const r = await window.Auth.admin(inv ? "invite_link" : "reset_link", { id: u.id }); linkDialog(r.link, u, inv); } catch (e) { toast(e.message, "err"); }
+    }));
+    const siteBtn = (s) => siteForm(s, reload);
+    $("#um-site-add", el).addEventListener("click", () => siteBtn(null));
+    $$("[data-sed]", el).forEach((b) => b.addEventListener("click", () => siteBtn(d.sites.find((s) => s.code === b.dataset.sed))));
+  }
+  function linkDialog(link, u, invite) {
+    const m = modal('<div class="mh"><h3>' + (invite ? "Invitation link" : "Password reset link") + " for " + esc(u.full_name || u.email) + '</h3></div><div class="mb"><p class="small">Send this link to <b>' + esc(u.email) + "</b> by email or chat. Opening it lets them " + (invite ? "set their own password and sign in" : "choose a new password") + '. It works once and expires (24 hours by default). Don\'t share it with anyone else.</p><textarea id="lk" readonly style="width:100%;height:90px;font-family:monospace;font-size:12px">' + esc(link || "") + '</textarea></div><div class="mf"><button class="btn" data-close>Close</button><button class="btn primary" id="lk-copy">' + ic("copy") + "Copy link</button></div>", { wide: true });
+    $("#lk-copy", m.el).addEventListener("click", async () => { const ta = $("#lk", m.el); ta.select(); try { await navigator.clipboard.writeText(ta.value); } catch (e) { document.execCommand("copy"); } toast("Link copied.", "ok"); });
+  }
+  function userForm(u, reload) {
+    const A = window.Auth, d = S.umData, isNew = !u, me = u && u.id === S.profile.id;
+    u = u || { full_name: "", email: "", role: "site_focal", site: "", tabs: A.FOCAL_DEFAULT_TABS.slice() };
+    const m = modal('<div class="mh"><h3>' + (isNew ? "Add user" : "Edit " + esc(u.full_name || u.email)) + '</h3></div><div class="mb"><div class="form">' +
+      '<label>Full name</label><input type="text" id="uf-name" value="' + esc(u.full_name) + '">' +
+      '<label>Email</label><input type="email" id="uf-email" value="' + esc(u.email) + '"' + (isNew ? "" : " disabled") + ">" +
+      '<label>Role</label><select id="uf-role"' + (me ? " disabled" : "") + ">" + ["site_focal", "admin", "hr_admin"].map((r) => '<option value="' + r + '"' + (u.role === r ? " selected" : "") + ">" + A.roleLabel(r) + "</option>").join("") + "</select>" +
+      '<label class="uf-f">Assigned site</label><select id="uf-site" class="uf-f"><option value="">— choose —</option>' + d.sites.filter((s) => s.active || s.code === u.site).map((s) => '<option value="' + esc(s.code) + '"' + (u.site === s.code ? " selected" : "") + ">" + esc(s.name + " (" + s.code + ")") + "</option>").join("") + "</select>" +
+      '<label class="uf-f">Tab access</label><div class="uf-f" id="uf-tabs">' + A.TABS.map(([k, l]) => '<label class="row small" style="gap:6px;margin:2px 0"><input type="checkbox" value="' + k + '"' + ((u.tabs || []).includes(k) ? " checked" : "") + "> " + esc(l) + "</label>").join("") + "</div>" +
+      '</div><p class="small muted" id="uf-note"></p>' + (me ? '<p class="small muted">You can\'t change your own role; ask another administrator.</p>' : "") + '</div><div class="mf"><button class="btn" data-close>Cancel</button><button class="btn primary" id="uf-ok">' + (isNew ? "Create & get invite link" : "Save changes") + "</button></div>");
+    const sync = () => {
+      const focal = $("#uf-role", m.el).value === "site_focal";
+      $$(".uf-f", m.el).forEach((x) => (x.style.display = focal ? "" : "none"));
+      $("#uf-note", m.el).textContent = focal ? "A Site Focal can only see and change data for the assigned site — the database enforces this." : "Administrators and HR Admins see all sites and all tabs, including User Management and the activity log.";
+    };
+    $("#uf-role", m.el).addEventListener("change", sync); sync();
+    $("#uf-ok", m.el).addEventListener("click", async () => {
+      const body = { full_name: $("#uf-name", m.el).value.trim(), role: $("#uf-role", m.el).value, site: $("#uf-site", m.el).value || null, tabs: $$("#uf-tabs input:checked", m.el).map((x) => x.value) };
+      if (!body.full_name) return toast("Enter the user's name.", "err");
+      if (body.role === "site_focal" && !body.site) return toast("Choose the site this focal is assigned to.", "err");
+      if (body.role === "site_focal" && !body.tabs.length) return toast("Give the focal at least one tab.", "err");
+      const btn = $("#uf-ok", m.el); btn.disabled = true;
+      try {
+        if (isNew) {
+          body.email = $("#uf-email", m.el).value.trim().toLowerCase();
+          if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(body.email)) { btn.disabled = false; return toast("Enter a valid email address.", "err"); }
+          const r = await window.Auth.admin("create", body);
+          m.close(); await reload(); linkDialog(r.link, body, true);
+        } else {
+          body.id = u.id; if (me) delete body.role;
+          await window.Auth.admin("update", body); m.close(); toast("Saved.", "ok"); await reload();
+        }
+      } catch (e) { btn.disabled = false; toast(e.message, "err"); }
+    });
+  }
+  function siteForm(s, reload) {
+    const isNew = !s; s = s || { code: "", name: "", site_number: "", active: true };
+    const m = modal('<div class="mh"><h3>' + (isNew ? "Add site" : "Edit site " + esc(s.code)) + '</h3></div><div class="mb"><div class="form"><label>LandBank station code</label><input type="text" id="sf-code" value="' + esc(s.code) + '"' + (isNew ? ' placeholder="e.g. 47SH006"' : " disabled") + '><label>Site name</label><input type="text" id="sf-name" value="' + esc(s.name) + '"><label>Site Report site no. (optional)</label><input type="text" id="sf-num" value="' + esc(s.site_number || "") + '"><label>Status</label><select id="sf-act"><option value="1"' + (s.active ? " selected" : "") + '>Active</option><option value="0"' + (s.active ? "" : " selected") + ">Inactive</option></select></div></div>" +
+      '<div class="mf"><button class="btn" data-close>Cancel</button><button class="btn primary" id="sf-ok">Save</button></div>');
+    $("#sf-ok", m.el).addEventListener("click", async () => {
+      try { await window.Auth.admin("save_site", { code: $("#sf-code", m.el).value, name: $("#sf-name", m.el).value, site_number: $("#sf-num", m.el).value, active: $("#sf-act", m.el).value === "1" }); m.close(); toast("Site saved.", "ok"); await reload(); }
+      catch (e) { toast(e.message, "err"); }
+    });
+  }
+
   window.__recon = S; // for diagnostics
   boot();
 })();
