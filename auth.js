@@ -254,8 +254,10 @@
   root.Auth = {
     start, rest, rpc, admin, log, signOut,
     changePassword: async (pw) => { await token(); await authFetch("/auth/v1/user", { password: pw }, "PUT"); await log("PASSWORD_CHANGED", "Changed own password"); },
-    isAdmin: (p) => !!p && p.active && (p.role === "admin" || p.role === "hr_admin"),
-    roleLabel: (r) => ({ admin: "Administrator", hr_admin: "HR Admin", site_focal: "Site Focal" }[r] || r),
+    isAdmin: (p) => !!p && p.active && p.role === "admin",
+    isCrossSite: (p) => !!p && p.active && (p.role === "admin" || p.role === "hr_admin"),
+    roleLabel: (r) => ({ admin: "System Administrator", hr_admin: "HR Administrator", site_focal: "Site Focal" }[r] || r),
+    HR_TABS: ["dashboard", "upload", "mapping", "recon", "disc", "reports"],
     TABS: [["dashboard", "Dashboard"], ["upload", "Upload Reports"], ["mapping", "Data Mapping"], ["recon", "Reconciliation"], ["disc", "Discrepancy Monitoring"], ["recv", "Receivables Monitoring"], ["reports", "Reports"], ["settings", "Settings"]],
     FOCAL_DEFAULT_TABS: ["upload", "recon", "disc"]
   };
