@@ -259,11 +259,30 @@
     }
     S.site = site; S.lb = lb; S.cov = cov;
     S.result = R.reconcile(site, lb, settings, engineOverrides(), cov);
+    // Reporting date of each uploaded report = first business day it covers (Site Report from its header period, LandBank by its day).
+    S.repDate = {}; for (const r of site.concat(lb)) if (r.fileId && (!S.repDate[r.fileId] || r.date < S.repDate[r.fileId])) S.repDate[r.fileId] = r.date;
   }
 
   /* ======================= scope (station / period filters) ======================= */
   const inScope = (st, per) => (!S.filter.station || st === S.filter.station) && (!S.filter.period || per === S.filter.period);
   const scopedItems = () => (S.result ? S.result.items.filter((i) => inScope(i.station, i.period)) : []);
+  /** Reporting date(s) of the report(s) an item came from. */
+  const itemRepDates = (it) => [it.site, it.lb].filter(Boolean).map((r) => (S.repDate || {})[r.fileId]).filter(Boolean);
+  /** Transaction-date and reporting-date filters shared by Reconciliation and Discrepancy Monitoring. */
+  function dateOk(it) {
+    const rc = S.rc;
+    if (rc.from && it.date < rc.from) return false;
+    if (rc.to && it.date > rc.to) return false;
+    if (rc.rfrom || rc.rto) { const ds = itemRepDates(it); if (!ds.some((d) => (!rc.rfrom || d >= rc.rfrom) && (!rc.rto || d <= rc.rto))) return false; }
+    return true;
+  }
+  const dateFilterHtml = (px) => '<label class="small muted">Transaction date <input type="date" id="' + px + '-from" value="' + (S.rc.from || "") + '"> – <input type="date" id="' + px + '-to" value="' + (S.rc.to || "") + '"></label>' +
+    '<label class="small muted">Reporting date <input type="date" id="' + px + '-rfrom" value="' + (S.rc.rfrom || "") + '"> – <input type="date" id="' + px + '-rto" value="' + (S.rc.rto || "") + '"></label>' +
+    (S.rc.from || S.rc.to || S.rc.rfrom || S.rc.rto ? '<button class="btn sm ghost" id="' + px + '-clr">Clear dates</button>' : "");
+  function bindDateFilter(el, px) {
+    [["from", "from"], ["to", "to"], ["rfrom", "rfrom"], ["rto", "rto"]].forEach(([id, k]) => { const i = $("#" + px + "-" + id, el); if (i) i.addEventListener("change", (e) => { S.rc[k] = e.target.value; S.rc.page = 0; render(); }); });
+    const c = $("#" + px + "-clr", el); if (c) c.addEventListener("click", () => { Object.assign(S.rc, { from: "", to: "", rfrom: "", rto: "" }); S.rc.page = 0; render(); });
+  }
   const scopedRecs = (side) => S[side].filter((r) => inScope(r.station, r.date.slice(0, 7)));
   function stationLabel(code) { const s = S.stations.find((x) => x.code === code); return s && s.name ? code + " · " + s.name : code; }
   function finalOf(st, per) { const f = S.finals.find((x) => x.station === st && x.period === per); return f && f.status === "final" ? f : null; }
@@ -812,8 +831,7 @@
         else if (rc.status === "_manual") { if (it.level !== "Manual") return false; }
         else if (it.status !== rc.status) return false;
       }
-      if (rc.from && it.date < rc.from) return false;
-      if (rc.to && it.date > rc.to) return false;
+      if (!dateOk(it)) return false;
       if (q) {
         const hay = [it.site && it.site.invoice, it.lb && it.lb.invoice, it.lb && it.lb.lbRef, it.lb && it.lb.plate, it.status, it.remarks.join(" "), it.notes.map((n) => n.text).join(" "), it.siteSubsidy, it.lbSubsidy, it.date].join(" ").toLowerCase();
         if (!hay.includes(q)) return false;
@@ -841,7 +859,7 @@
       (fin && fin.status === "final" ? '<div class="banner lock fx"><span>' + ic("lock").replace("<svg", '<svg style="width:16px;height:16px"') + " <b>" + esc(stationLabel(fin.station)) + " · " + monthName(fin.period) + "</b> was finalized by " + esc(who(fin)) + " on " + fmtTs(fin.ts) + ". Manual changes are locked.</span>" + '<span class="spacer"></span>' + (S.canAdmin ? '<button class="btn sm" id="reopen">Reopen</button>' : "") + "</div>" : "") +
       '<div class="card"><div class="hd" style="flex-wrap:wrap;gap:8px"><input type="search" id="rc-q" placeholder="Search invoice, LBP ref, plate, remark…" value="' + esc(rc.q) + '" style="width:260px">' +
       '<select id="rc-st">' + FILTERS.map(([v, l]) => '<option value="' + v + '"' + (rc.status === v ? " selected" : "") + ">" + esc(l) + "</option>").join("") + "</select>" +
-      '<label class="small muted">From <input type="date" id="rc-from" value="' + rc.from + '"></label><label class="small muted">To <input type="date" id="rc-to" value="' + rc.to + '"></label>' +
+      dateFilterHtml("rc") +
       '<span class="grow"></span><button class="btn" id="rc-match"' + (canMatch ? "" : " disabled") + ' title="Select one Site-only and one LandBank-only row">Match selected</button><button class="btn" id="rc-xl">' + ic("dl") + 'Export to Excel</button>' + (S.profile && !S.isAdmin ? "" : '<button class="btn primary" id="rc-final">' + ic("lock") + "Finalize…</button>") + "</div>" +
       '<div class="tbl-wrap" style="max-height:68vh"><table class="t"><thead><tr><th></th>' + sortTh("date", "Transaction Date") + sortTh("inv", "Invoice / Voucher No.") + '<th class="n">Site Liters</th><th class="n">LandBank Liters</th>' + sortTh("site", "Site Subsidy", "n") + sortTh("lb", "LandBank Amount", "n") + sortTh("var", "Variance", "n") + sortTh("status", "Status") + "<th>Remarks</th></tr></thead><tbody>" +
       (view.length ? view.map((it) => {
@@ -855,8 +873,7 @@
     const rerender = () => { const pos = $("#rc-q") === document.activeElement; render(); if (pos) { const q = $("#rc-q"); q.focus(); q.setSelectionRange(q.value.length, q.value.length); } };
     let tmr; $("#rc-q", el).addEventListener("input", (e) => { clearTimeout(tmr); tmr = setTimeout(() => { rc.q = e.target.value; rc.page = 0; rerender(); }, 250); });
     $("#rc-st", el).addEventListener("change", (e) => { rc.status = e.target.value; rc.page = 0; render(); });
-    $("#rc-from", el).addEventListener("change", (e) => { rc.from = e.target.value; rc.page = 0; render(); });
-    $("#rc-to", el).addEventListener("change", (e) => { rc.to = e.target.value; rc.page = 0; render(); });
+    bindDateFilter(el, "rc");
     $$("[data-sort]", el).forEach((th) => th.addEventListener("click", () => { if (rc.sort === th.dataset.sort) rc.dir *= -1; else { rc.sort = th.dataset.sort; rc.dir = th.dataset.sort === "date" ? 1 : -1; } render(); }));
     $("#pg-prev", el).addEventListener("click", () => { rc.page--; render(); });
     $("#pg-next", el).addEventListener("click", () => { rc.page++; render(); });
@@ -1043,7 +1060,7 @@
   /* ======================= DISCREPANCY MONITORING ======================= */
   function vDisc(el) {
     if (!S.result || !S.files.length) return emptyState(el);
-    const items = scopedItems();
+    const items = scopedItems().filter(dateOk);
     const cats = R.STATUS_ORDER.filter((s) => s !== ST.MATCHED).map((s) => { const xs = items.filter((i) => i.status === s); return { s, n: xs.length, open: xs.filter((i) => !i.flags.timing && !i.resolved).length, amt: R.r2(xs.reduce((a, i) => a + Math.abs(i.siteSubsidy || 0) + Math.abs(i.lbSubsidy || 0) - (i.site && i.lb ? Math.abs(i.lbSubsidy) : 0), 0)) }; });
     const groups = {
       action: { t: "Requires action", d: "Discrepancies that are not cut-off items and not yet resolved.", f: (i) => i.status !== ST.MATCHED && !i.flags.timing && !i.resolved },
@@ -1056,11 +1073,13 @@
     const list = items.filter(g.f);
     const today = R.toMs(new Date().toISOString().slice(0, 10));
     el.innerHTML = '<div class="grid g4 gap16">' + cats.map((c) => '<div class="card kpi" style="cursor:pointer" data-cat="' + esc(c.s) + '"><div class="lb">' + chip(c.s) + '</div><div class="v">' + N(c.n) + '</div><div class="s">' + (c.n ? N(c.open) + " open · " + P(c.amt) : "none") + "</div></div>").join("") + "</div>" +
+      '<div class="card gap16"><div class="hd" style="flex-wrap:wrap;gap:10px"><span class="small"><b>Filter</b></span>' + dateFilterHtml("df") + '<span class="grow"></span><span class="small muted">Branch and period: top bar</span></div></div>' +
       '<div class="tabs">' + Object.entries(groups).map(([k, x]) => '<button data-g="' + k + '" class="' + (S.disc === k ? "on" : "") + '">' + esc(x.t) + " (" + items.filter(x.f).length + ")</button>").join("") + "</div>" +
       '<div class="card"><div class="hd"><h3>' + esc(g.t) + '</h3><span class="sub">' + esc(g.d) + '</span><span class="grow"></span><button class="btn sm" id="d-xl">' + ic("dl") + 'Export</button></div><div class="bd flush"><div class="tbl-wrap" style="max-height:62vh"><table class="t"><thead><tr><th>Date</th><th>Station</th><th>Invoice</th><th class="n">Site</th><th class="n">LandBank</th><th class="n">Variance</th><th>Status</th><th class="n">Age (days)</th><th>Remarks</th></tr></thead><tbody>' +
       (list.length ? list.map((it) => '<tr class="click" data-id="' + esc(it.id) + '"><td>' + it.date + '</td><td class="small">' + esc(it.station) + "</td><td>" + esc(it.invoice || "(blank)") + (it.site && it.lb && it.site.inv !== it.lb.inv ? '<div class="xs muted">LB: ' + esc(it.lb.invoice || "(blank)") + "</div>" : "") + '</td><td class="n">' + P(it.siteSubsidy) + '</td><td class="n">' + P(it.lbSubsidy) + '</td><td class="n">' + (Math.abs(it.variance) > 0.004 ? P(it.variance) : "—") + "</td><td>" + chip(it.status) + "<div>" + itemTags(it) + '</div></td><td class="n">' + N(Math.max(0, Math.round((today - R.toMs(it.date)) / 86400000))) + '</td><td class="rem">' + esc(it.remarks.join(" ")) + (it.notes.length ? '<div class="xs" style="color:#1c5cab">Latest note: ' + esc(it.notes[it.notes.length - 1].text) + "</div>" : "") + "</td></tr>").join("") : '<tr><td colspan="9"><div class="empty small">' + ic("check").replace("<svg", '<svg style="width:22px;height:22px;color:#0ca30c"') + "<div>Nothing here.</div></div></td></tr>") +
       "</tbody></table></div></div></div>";
     $$("[data-g]", el).forEach((b) => b.addEventListener("click", () => { S.disc = b.dataset.g; render(); }));
+    bindDateFilter(el, "df");
     $$("[data-cat]", el).forEach((c) => c.addEventListener("click", () => { S.rc.status = c.dataset.cat; S.rc.page = 0; go("recon"); }));
     $$("tr[data-id]", el).forEach((tr) => tr.addEventListener("click", () => openItem(tr.dataset.id)));
     $("#d-xl", el).addEventListener("click", () => exportReport("custom", list, "Discrepancies – " + g.t));
