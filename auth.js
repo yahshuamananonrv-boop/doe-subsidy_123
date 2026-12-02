@@ -185,9 +185,35 @@
     });
   }
 
+  /* Invite / reset links carry a one-time code (#setup=...). It is redeemed only when the person clicks
+     Continue, so link previews and browser pre-loading can't use it up. */
+  function setupScreen(el, code, type) {
+    return new Promise((resolve) => {
+      screen(el, "<h2>" + (type === "recovery" ? "Reset your password" : "Set up your account") + '</h2><p class="small muted">' + (type === "recovery" ? "Click Continue to choose a new password." : "Click Continue to choose the password you'll use to sign in.") + '</p><div id="au-msg" class="auth-msg"></div><button class="btn primary" style="width:100%" id="au-go">Continue</button>');
+      el.querySelector("#au-go").addEventListener("click", async () => {
+        const btn = el.querySelector("#au-go"); btn.disabled = true; btn.textContent = "Checking link\u2026";
+        try {
+          saveSession(null);
+          const s = await authFetch("/auth/v1/verify", { type: type === "recovery" ? "recovery" : "invite", token_hash: code });
+          saveSession(s); resolve({ type: type === "recovery" ? "recovery" : "invite" });
+        } catch (err) {
+          btn.disabled = false; btn.textContent = "Continue";
+          msg(el, "This link has already been used or has expired. Ask your administrator for a new one. If you already set your password, just sign in.");
+          el.querySelector("#au-go").outerHTML = '<button class="btn" style="width:100%" id="au-login">Go to sign in</button>';
+          el.querySelector("#au-login").addEventListener("click", () => resolve(null));
+        }
+      });
+    });
+  }
+
   /* Tokens arriving in the URL from an invite or reset link. */
   function takeUrlSession() {
     const h = location.hash || "";
+    if (h.indexOf("setup=") >= 0) {
+      const q0 = new URLSearchParams(h.slice(1));
+      try { history.replaceState(null, "", location.pathname + location.search); } catch (e) { location.hash = ""; }
+      return { setup: q0.get("setup"), type: q0.get("type") || "invite" };
+    }
     if (h.indexOf("access_token=") < 0 && h.indexOf("error_description=") < 0) return null;
     const q = new URLSearchParams(h.slice(1));
     try { history.replaceState(null, "", location.pathname + location.search); } catch (e) { location.hash = ""; }
@@ -207,7 +233,8 @@
     C = await loadConfig();
     if (!C) return null;
     session = lsGet(LS_KEY);
-    const fromUrl = takeUrlSession();
+    let fromUrl = takeUrlSession();
+    if (fromUrl && fromUrl.setup) fromUrl = await setupScreen(el, fromUrl.setup, fromUrl.type);
     let note = fromUrl && fromUrl.error ? "That link is invalid or has expired. Ask your administrator for a new one." : "";
     for (;;) {
       if (!session) { await loginScreen(el, note); note = ""; }
