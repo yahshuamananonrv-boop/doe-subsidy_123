@@ -10,6 +10,7 @@ function cfg() {
   const url = (process.env.SUPABASE_URL || "").trim().replace(/\/+$/, "");
   const key = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
   if (!url || !key) throw httpErr(500, "Server is not configured: SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY missing in Vercel.");
+  if (/[^\x21-\x7e]/.test(key)) throw httpErr(500, "SUPABASE_SERVICE_ROLE_KEY in Vercel contains hidden or invalid characters (for example the \u2022 dots of a masked key). Copy the full secret key from Supabase again.");
   return { url, key };
 }
 function httpErr(status, message) { const e = new Error(message); e.status = status; return e; }
