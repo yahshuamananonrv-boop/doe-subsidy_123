@@ -85,6 +85,14 @@ function redirectTo(req) {
   return proto + "://" + req.headers.host + "/";
 }
 
+/** A link to the app carrying the one-time code. Opening or previewing it uses nothing up:
+    the code is only redeemed when the person clicks "Continue" on the page it opens. */
+function appLink(req, link, type) {
+  const th = link.hashed_token || (link.properties && link.properties.hashed_token);
+  if (!th) return link.action_link || (link.properties && link.properties.action_link);
+  return redirectTo(req) + "#setup=" + encodeURIComponent(th) + "&type=" + encodeURIComponent(type);
+}
+
 async function getProfile(id) {
   const rows = await sb("/rest/v1/profiles?id=eq." + encodeURIComponent(id) + "&select=*");
   if (!rows.length) throw httpErr(404, "User not found.");
@@ -117,7 +125,7 @@ const actions = {
     if (existing.length) throw httpErr(400, "A user with this email already exists.");
     const link = await sb("/auth/v1/admin/generate_link", { method: "POST", body: { type: "invite", email, redirect_to: redirectTo(req) } });
     const uid = link.id || (link.user && link.user.id);
-    const action_link = link.action_link || (link.properties && link.properties.action_link);
+    const action_link = appLink(req, link, "invite");
     if (!uid) throw httpErr(502, "Supabase did not return the new user.");
     await sb("/rest/v1/profiles?on_conflict=id", {
       method: "POST", headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
@@ -155,17 +163,18 @@ const actions = {
   async invite_link(by, b, req) {
     const p = await getProfile(b.id);
     let link;
+    let type = "invite";
     try { link = await sb("/auth/v1/admin/generate_link", { method: "POST", body: { type: "invite", email: p.email, redirect_to: redirectTo(req) } }); }
-    catch (e) { link = await sb("/auth/v1/admin/generate_link", { method: "POST", body: { type: "recovery", email: p.email, redirect_to: redirectTo(req) } }); }
+    catch (e) { type = "recovery"; link = await sb("/auth/v1/admin/generate_link", { method: "POST", body: { type: "recovery", email: p.email, redirect_to: redirectTo(req) } }); }
     await log(by, "INVITE_LINK", "New sign-in setup link generated for " + label(p), p.id);
-    return { link: link.action_link || (link.properties && link.properties.action_link) };
+    return { link: appLink(req, link, type) };
   },
 
   async reset_link(by, b, req) {
     const p = await getProfile(b.id);
     const link = await sb("/auth/v1/admin/generate_link", { method: "POST", body: { type: "recovery", email: p.email, redirect_to: redirectTo(req) } });
     await log(by, "PASSWORD_RESET_LINK", "Password reset link generated for " + label(p), p.id);
-    return { link: link.action_link || (link.properties && link.properties.action_link) };
+    return { link: appLink(req, link, "recovery") };
   },
 
   async save_site(by, b) {
