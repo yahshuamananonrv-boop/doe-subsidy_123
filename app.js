@@ -53,7 +53,7 @@
 
   /* ======================= state ======================= */
   const S = {
-    conn: null, store: null, demo: false, ro: false, canAdmin: true, me: { id: null, name: "" }, names: {}, profile: null, isAdmin: true, fileSite: {},
+    conn: null, store: null, demo: false, ro: false, canAdmin: true, me: { id: null, name: "" }, names: {}, profile: null, isAdmin: true, isCross: true, sitesList: [], fileSite: {},
     files: [], staged: [], mappings: {}, stations: [], settings: JSON.parse(JSON.stringify(R.DEFAULT_SETTINGS)),
     ov: { matches: [], unmatches: [], notes: [], resolved: [] }, audit: [], receipts: [], approvals: [], finals: [],
     site: [], lb: [], cov: { site: {}, lb: {} }, result: null,
@@ -124,12 +124,14 @@
   function clean(o) { const x = Object.assign({}, o); Object.keys(x).forEach((k) => x[k] === undefined && delete x[k]); return x; }
 
   /* ---------- site tags (secure cloud mode) ---------- */
-  const isFocal = () => !!(S.profile && !S.isAdmin);
+  const isFocal = () => !!(S.profile && S.profile.role === "site_focal");
   function stationByValue(v) {
     if (v == null || v === "") return null;
     const t = String(v).trim();
     const st = S.stations.find((s) => (s.code && s.code.toUpperCase() === t.toUpperCase()) || (s.siteNumber != null && String(s.siteNumber) === t));
     if (st) return st.code;
+    const si = (S.sitesList || []).find((s) => s.site_number != null && String(s.site_number) === t);
+    if (si) return si.code;
     return /^\d{2}SH\d{3}$/i.test(t) ? t.toUpperCase() : null;
   }
   /** Station code a file belongs to, from its name, report header or station column; null if unknown. */
@@ -164,7 +166,7 @@
   }
   /** Admin: files saved before their station was known get re-tagged once it is. */
   async function retagFiles() {
-    if (!S.profile || !S.isAdmin || S.store.mode !== "cloud") return;
+    if (!S.profile || !S.isCross || S.store.mode !== "cloud") return;
     for (const f of S.files) {
       if (S.fileSite[f.id] && S.fileSite[f.id] !== "unassigned") continue;
       const st = fileStation(f); if (!st) continue;
@@ -626,15 +628,25 @@
     if (S.view === "upload") render();
   }
   function stagedHtml() {
-    return '<div class="card gap16" style="border-color:#c3d8f3"><div class="hd"><h3>Ready to process — review before saving</h3><span class="sub">' + S.staged.length + ' file(s)</span><span class="grow"></span><button class="btn" id="stg-clear">Discard</button><button class="btn primary" id="stg-go">Save & reconcile</button></div><div class="bd flush"><table class="t"><thead><tr><th>Report</th><th>File</th><th>Detected header</th><th class="n">Rows</th><th>Required fields</th><th>Report info</th><th></th></tr></thead><tbody>' +
+    return '<div class="card gap16" style="border-color:#c3d8f3"><div class="hd"><h3>Ready to process — review before saving</h3><span class="sub">' + S.staged.length + ' file(s)</span><span class="grow"></span><button class="btn" id="stg-clear">Discard</button><button class="btn primary" id="stg-go">Save & reconcile</button></div><div class="bd flush"><table class="t"><thead><tr><th>Report</th><th>File</th><th>Detected header</th><th class="n">Rows</th><th>Required fields</th><th>Report info</th>' + (S.store.mode === "cloud" ? "<th>Branch</th>" : "") + '<th></th></tr></thead><tbody>' +
       S.staged.map((f) => {
         const map = S.mappings[mapKey(f)] || R.autoMap(f.headers, f.meta, f.side);
         const miss = R.missingRequired(map, f.side);
-        return '<tr><td><select data-side="' + f.id + '"><option value="site"' + (f.side === "site" ? " selected" : "") + '>Site Report</option><option value="lb"' + (f.side === "lb" ? " selected" : "") + ">LandBank</option></select></td><td>" + esc(f.name) + (f.encrypted ? ' <span class="tag">decrypted</span>' : "") + '</td><td class="small">Sheet "' + esc(f.sheet) + '", row ' + f.headerRow + ' · ' + f.headers.length + ' columns</td><td class="n">' + N(f.rowCount) + "</td><td>" + (miss.length ? '<span class="chip critical">Missing: ' + esc(miss.join(", ")) + "</span>" : '<span class="chip good">' + ic("check") + "All found</span>") + '</td><td class="small muted">' + esc(Object.entries(f.meta || {}).filter(([k]) => /site|period|start|end/i.test(k)).map(([k, v]) => k + ": " + v).join(" · ")) + '</td><td class="row" style="flex-wrap:nowrap"><button class="btn sm" data-sprev="' + f.id + '">Preview</button><button class="btn sm ghost" data-sdel="' + f.id + '">' + ic("x") + "</button></td></tr>";
+        return '<tr><td><select data-side="' + f.id + '"><option value="site"' + (f.side === "site" ? " selected" : "") + '>Site Report</option><option value="lb"' + (f.side === "lb" ? " selected" : "") + ">LandBank</option></select></td><td>" + esc(f.name) + (f.encrypted ? ' <span class="tag">decrypted</span>' : "") + '</td><td class="small">Sheet "' + esc(f.sheet) + '", row ' + f.headerRow + ' · ' + f.headers.length + ' columns</td><td class="n">' + N(f.rowCount) + "</td><td>" + (miss.length ? '<span class="chip critical">Missing: ' + esc(miss.join(", ")) + "</span>" : '<span class="chip good">' + ic("check") + "All found</span>") + '</td><td class="small muted">' + esc(Object.entries(f.meta || {}).filter(([k]) => /site|period|start|end/i.test(k)).map(([k, v]) => k + ": " + v).join(" · ")) + '</td>' + (S.store.mode === "cloud" ? "<td>" + stagedBranch(f) + "</td>" : "") + '<td class="row" style="flex-wrap:nowrap"><button class="btn sm" data-sprev="' + f.id + '">Preview</button><button class="btn sm ghost" data-sdel="' + f.id + '">' + ic("x") + "</button></td></tr>";
       }).join("") + "</tbody></table></div></div>";
+  }
+  /** Branch a staged file will be saved under: Site Focals always their own; others the station read from the
+      file, or (when the file doesn't say) the branch they pick here. */
+  function stagedBranch(f) {
+    if (isFocal()) return esc(stationLabel(S.profile.site));
+    const det = fileStation(f);
+    if (det) return esc(stationLabel(det)) + ' <span class="small muted">(from file)</span>';
+    const opts = (S.sitesList.length ? S.sitesList.map((x) => [x.code, x.name + " (" + x.code + ")"]) : S.stations.map((x) => [x.code, stationLabel(x.code)]));
+    return '<select data-ssite="' + f.id + '"><option value="">— choose branch —</option>' + opts.map(([c, l]) => '<option value="' + esc(c) + '"' + (f.siteSel === c ? " selected" : "") + ">" + esc(l) + "</option>").join("") + "</select>";
   }
   function bindStaged(el) {
     if (!S.staged.length) return;
+    $$("select[data-ssite]", el).forEach((sel) => sel.addEventListener("change", () => { const f = S.staged.find((x) => x.id === sel.dataset.ssite); if (f) f.siteSel = sel.value; }));
     $("#stg-clear", el).addEventListener("click", () => { S.staged = []; render(); });
     $("#stg-go", el).addEventListener("click", () => commitStaged());
     $$("[data-sprev]", el).forEach((b) => b.addEventListener("click", () => previewFile(S.staged.find((f) => f.id === b.dataset.sprev), true)));
@@ -663,7 +675,8 @@
           await audit("UPLOAD_BLOCKED", "Blocked upload of " + f.name + ": file is for station " + stn + ", user is assigned to " + S.profile.site + ".", f.id);
           S.staged = S.staged.filter((x) => x.id !== f.id); k++; show(); continue;
         }
-        S.fileSite[f.id] = isFocal() ? S.profile.site : (stn || "unassigned");
+        if (!isFocal() && !S.isAdmin && !stn && !f.siteSel) { toast("Choose the branch for " + f.name + " in the Branch column, then click Save again.", "err"); k++; show(); continue; }
+        S.fileSite[f.id] = isFocal() ? S.profile.site : (stn || f.siteSel || "unassigned");
       }
       const key = mapKey(f);
       if (!S.mappings[key]) { const m = R.autoMap(f.headers, f.meta, f.side); S.mappings[key] = m; await put("mappings", key, { side: f.side, headers: f.headers, map: m }); await audit("MAPPING_AUTO", "Auto-detected column mapping for " + (f.side === "site" ? "Site Report" : "LandBank") + " layout (" + f.headers.length + " columns) from " + f.name, key); }
@@ -829,7 +842,7 @@
       '<div class="card"><div class="hd" style="flex-wrap:wrap;gap:8px"><input type="search" id="rc-q" placeholder="Search invoice, LBP ref, plate, remark…" value="' + esc(rc.q) + '" style="width:260px">' +
       '<select id="rc-st">' + FILTERS.map(([v, l]) => '<option value="' + v + '"' + (rc.status === v ? " selected" : "") + ">" + esc(l) + "</option>").join("") + "</select>" +
       '<label class="small muted">From <input type="date" id="rc-from" value="' + rc.from + '"></label><label class="small muted">To <input type="date" id="rc-to" value="' + rc.to + '"></label>' +
-      '<span class="grow"></span><button class="btn" id="rc-match"' + (canMatch ? "" : " disabled") + ' title="Select one Site-only and one LandBank-only row">Match selected</button><button class="btn" id="rc-xl">' + ic("dl") + 'Export to Excel</button>' + (isFocal() ? "" : '<button class="btn primary" id="rc-final">' + ic("lock") + "Finalize…</button>") + "</div>" +
+      '<span class="grow"></span><button class="btn" id="rc-match"' + (canMatch ? "" : " disabled") + ' title="Select one Site-only and one LandBank-only row">Match selected</button><button class="btn" id="rc-xl">' + ic("dl") + 'Export to Excel</button>' + (S.profile && !S.isAdmin ? "" : '<button class="btn primary" id="rc-final">' + ic("lock") + "Finalize…</button>") + "</div>" +
       '<div class="tbl-wrap" style="max-height:68vh"><table class="t"><thead><tr><th></th>' + sortTh("date", "Transaction Date") + sortTh("inv", "Invoice / Voucher No.") + '<th class="n">Site Liters</th><th class="n">LandBank Liters</th>' + sortTh("site", "Site Subsidy", "n") + sortTh("lb", "LandBank Amount", "n") + sortTh("var", "Variance", "n") + sortTh("status", "Status") + "<th>Remarks</th></tr></thead><tbody>" +
       (view.length ? view.map((it) => {
         const single = !(it.site && it.lb);
@@ -1686,7 +1699,8 @@
     if (window.Auth) { try { cloud = await window.Auth.start($("#app")); } catch (e) { console.error(e); } }
     if (cloud) {
       const p = cloud.profile;
-      S.profile = p; S.isAdmin = window.Auth.isAdmin(p);
+      S.profile = p; S.isAdmin = window.Auth.isAdmin(p); S.isCross = window.Auth.isCrossSite(p);
+      try { S.sitesList = ((await window.Auth.rest("sites?select=code,name,site_number,active&order=name")).data || []).filter((x) => x.active); } catch (e) { S.sitesList = []; }
       $("#app").innerHTML = '<div class="loading"><div class="spin"></div><div id="ld">Loading your data…</div></div>';
       S.conn = { store: window.ReconStore.makeCloud(window.Auth, siteFor), user: null, userId: p.id, canWrite: true, canAdmin: S.isAdmin, cloud: true };
       S.store = S.conn.store; S.ro = false; S.canAdmin = S.isAdmin; S.me = { id: p.id, name: p.full_name || p.email };
@@ -1698,7 +1712,7 @@
     }
     try { await loadAll(); } catch (e) { console.error(e); toast("Could not load saved data: " + e.message, "err"); }
     recompute();
-    if (cloud && S.isAdmin) { try { await retagFiles(); } catch (e) { console.warn(e); } }
+    if (cloud && S.isCross) { try { await retagFiles(); } catch (e) { console.warn(e); } }
     const h = (location.hash || "").slice(1);
     if (VIEWS.some((v) => v[0] === h)) S.view = h;
     render();
@@ -1775,7 +1789,7 @@
       '<span class="grow"></span><button class="btn primary" id="um-add">Add user</button></div><div class="bd flush"><div class="tbl-wrap"><table class="t"><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Assigned site</th><th>Tab access</th><th>Status</th><th>Last sign-in</th><th></th></tr></thead><tbody>' +
       (list.length ? list.map((u) => {
         const st = userStatus(u), me = u.id === S.profile.id;
-        return "<tr><td><b>" + esc(u.full_name || "—") + "</b>" + (me ? ' <span class="tag">you</span>' : "") + '</td><td class="small">' + esc(u.email) + "</td><td>" + esc(A.roleLabel(u.role)) + '</td><td class="small">' + (u.role === "site_focal" ? esc(siteName(u.site)) : "All sites") + '</td><td class="small">' + (u.role === "site_focal" ? esc((u.tabs || []).map(tabName).join(", ") || "None") : "All tabs") + '</td><td><span class="chip ' + (st === "Active" ? "good" : st === "Invited" ? "warn" : "neutral") + '">' + st + '</span></td><td class="small">' + (u.last_login ? fmtTs(u.last_login) : "Never") + '</td><td class="row" style="flex-wrap:nowrap"><button class="btn sm" data-ued="' + u.id + '">Edit</button>' +
+        return "<tr><td><b>" + esc(u.full_name || "—") + "</b>" + (me ? ' <span class="tag">you</span>' : "") + '</td><td class="small">' + esc(u.email) + "</td><td>" + esc(A.roleLabel(u.role)) + '</td><td class="small">' + (u.role === "site_focal" ? esc(siteName(u.site)) : "All sites") + '</td><td class="small">' + (u.role !== "admin" ? esc((u.tabs || []).map(tabName).join(", ") || "None") : "All tabs") + '</td><td><span class="chip ' + (st === "Active" ? "good" : st === "Invited" ? "warn" : "neutral") + '">' + st + '</span></td><td class="small">' + (u.last_login ? fmtTs(u.last_login) : "Never") + '</td><td class="row" style="flex-wrap:nowrap"><button class="btn sm" data-ued="' + u.id + '">Edit</button>' +
           (me ? "" : '<button class="btn sm" data-uact="' + u.id + '">' + (u.active ? "Deactivate" : "Activate") + "</button>") +
           '<button class="btn sm ghost" data-ulink="' + u.id + '">' + (st === "Invited" ? "Invite link" : "Reset link") + "</button></td></tr>";
       }).join("") : '<tr><td colspan="8"><div class="empty small">No users match.</div></td></tr>') + "</tbody></table></div></div></div>" +
@@ -1812,20 +1826,22 @@
       '<label>Full name</label><input type="text" id="uf-name" value="' + esc(u.full_name) + '">' +
       '<label>Email</label><input type="email" id="uf-email" value="' + esc(u.email) + '"' + (isNew ? "" : " disabled") + ">" +
       '<label>Role</label><select id="uf-role"' + (me ? " disabled" : "") + ">" + ["site_focal", "admin", "hr_admin"].map((r) => '<option value="' + r + '"' + (u.role === r ? " selected" : "") + ">" + A.roleLabel(r) + "</option>").join("") + "</select>" +
-      '<label class="uf-f">Assigned site</label><select id="uf-site" class="uf-f"><option value="">— choose —</option>' + d.sites.filter((s) => s.active || s.code === u.site).map((s) => '<option value="' + esc(s.code) + '"' + (u.site === s.code ? " selected" : "") + ">" + esc(s.name + " (" + s.code + ")") + "</option>").join("") + "</select>" +
-      '<label class="uf-f">Tab access</label><div class="uf-f" id="uf-tabs">' + A.TABS.map(([k, l]) => '<label class="row small" style="gap:6px;margin:2px 0"><input type="checkbox" value="' + k + '"' + ((u.tabs || []).includes(k) ? " checked" : "") + "> " + esc(l) + "</label>").join("") + "</div>" +
+      '<label class="uf-s">Assigned site</label><select id="uf-site" class="uf-s"><option value="">— choose —</option>' + d.sites.filter((s) => s.active || s.code === u.site).map((s) => '<option value="' + esc(s.code) + '"' + (u.site === s.code ? " selected" : "") + ">" + esc(s.name + " (" + s.code + ")") + "</option>").join("") + "</select>" +
+      '<label class="uf-t">Tab access</label><div class="uf-t" id="uf-tabs">' + A.TABS.map(([k, l]) => '<label class="row small" style="gap:6px;margin:2px 0"><input type="checkbox" value="' + k + '"' + ((u.tabs || []).includes(k) ? " checked" : "") + "> " + esc(l) + "</label>").join("") + "</div>" +
       '</div><p class="small muted" id="uf-note"></p>' + (me ? '<p class="small muted">You can\'t change your own role; ask another administrator.</p>' : "") + '</div><div class="mf"><button class="btn" data-close>Cancel</button><button class="btn primary" id="uf-ok">' + (isNew ? "Create & get invite link" : "Save changes") + "</button></div>");
     const sync = () => {
-      const focal = $("#uf-role", m.el).value === "site_focal";
-      $$(".uf-f", m.el).forEach((x) => (x.style.display = focal ? "" : "none"));
-      $("#uf-note", m.el).textContent = focal ? "A Site Focal can only see and change data for the assigned site — the database enforces this." : "Administrators and HR Admins see all sites and all tabs, including User Management and the activity log.";
+      const role = $("#uf-role", m.el).value, focal = role === "site_focal", hr = role === "hr_admin";
+      $$(".uf-s", m.el).forEach((x) => (x.style.display = focal ? "" : "none"));
+      $$(".uf-t", m.el).forEach((x) => (x.style.display = focal || hr ? "" : "none"));
+      $$("#uf-tabs input", m.el).forEach((x) => { const ok = !hr || A.HR_TABS.includes(x.value); x.disabled = !ok; if (!ok) x.checked = false; });
+      $("#uf-note", m.el).textContent = focal ? "A Site Focal can only see and change data for the assigned site — the database enforces this." : hr ? "An HR Administrator works in the chosen tabs across all sites (upload, reconciliation, discrepancies). No user management, settings or bank statement reconciliation." : "A System Administrator has every tab and site, including User Management, settings, receivables and the activity log.";
     };
     $("#uf-role", m.el).addEventListener("change", sync); sync();
     $("#uf-ok", m.el).addEventListener("click", async () => {
       const body = { full_name: $("#uf-name", m.el).value.trim(), role: $("#uf-role", m.el).value, site: $("#uf-site", m.el).value || null, tabs: $$("#uf-tabs input:checked", m.el).map((x) => x.value) };
       if (!body.full_name) return toast("Enter the user's name.", "err");
       if (body.role === "site_focal" && !body.site) return toast("Choose the site this focal is assigned to.", "err");
-      if (body.role === "site_focal" && !body.tabs.length) return toast("Give the focal at least one tab.", "err");
+      if (body.role !== "admin" && !body.tabs.length) return toast("Give this user at least one tab.", "err");
       const btn = $("#uf-ok", m.el); btn.disabled = true;
       try {
         if (isNew) {
