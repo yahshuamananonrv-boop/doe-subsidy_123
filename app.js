@@ -768,7 +768,7 @@
     }
     if (g.side === "site" && map.refCode && !Object.keys(refVals).length) for (const f of g.files) for (const r of f.rows) { const v = r.c[map.refCode.col]; refVals[v] = (refVals[v] || 0) + 1; }
     const doeLike = (v) => /doe|subsid|fuel ?sub/i.test(String(v == null ? "" : v));
-    const zeroFiles = g.side === "site" ? g.files.filter((f) => f._norm && f._norm.count === 0) : [];
+    const zh = zeroHidden(), zeroFiles = g.side === "site" ? g.files.filter((f) => f._norm && f._norm.count === 0 && !zh.has(f.id)) : [];
     const candMop = [], candRef = [];
     if (zeroFiles.length) {
       const fm = (S.settings.siteFilters.mop || []).map(fkey), fr = (S.settings.siteFilters.refCode || []).map(fkey);
@@ -780,7 +780,7 @@
       }
     }
     const zeroHtml = zeroFiles.length ? '<div class="banner err"><b>' + zeroFiles.length + " file(s) with this layout have 0 DOE subsidy rows</b> (" + esc(zeroFiles.map((f) => f.name).join(", ")) + "). The current filter is MOP Name: <b>" + esc((S.settings.siteFilters.mop || []).join(", ") || "any") + "</b>, Reference Code: <b>" + esc((S.settings.siteFilters.refCode || []).join(", ") || "any") + "</b>." +
-      ((candMop.length || candRef.length) ? "<div style=\"margin-top:6px\">These values in those files look like DOE subsidy: " + (candMop.length ? "MOP Name <b>" + esc(candMop.join(", ")) + "</b> " : "") + (candRef.length ? "Reference Code <b>" + esc(candRef.join(", ")) + "</b>" : "") + '. <button class="btn sm" id="filt-auto" style="margin-left:6px">Include these values</button></div>' : "<div style=\"margin-top:6px\">No values containing \"DOE\" were found. Tick the correct MOP Name and Reference Code values on the right, then Save filter.</div>") + "</div>" : "";
+      ((candMop.length || candRef.length) ? "<div style=\"margin-top:6px\">These values in those files look like DOE subsidy: " + (candMop.length ? "MOP Name <b>" + esc(candMop.join(", ")) + "</b> " : "") + (candRef.length ? "Reference Code <b>" + esc(candRef.join(", ")) + "</b>" : "") + '. <button class="btn sm" id="filt-auto" style="margin-left:6px">Include these values</button></div>' : "<div style=\"margin-top:6px\">No values containing \"DOE\" were found. Tick the correct MOP Name and Reference Code values on the right, then Save filter.</div>") + '<div style="margin-top:6px"><button class="btn sm ghost" id="zero-hide-map" title="Hide this warning for these files. It comes back if another file has 0 DOE rows.">Hide this warning</button></div></div>' : "";
     el.innerHTML =
       '<div class="row gap16"><label class="small muted">Report layout</label><select id="map-sel">' + keys.map((k) => '<option value="' + k + '"' + (k === S.mapSel ? " selected" : "") + ">" + (groups[k].side === "site" ? "Site Report" : "LandBank") + " · " + groups[k].headers.length + " columns · " + groups[k].files.length + " file(s): " + esc(groups[k].files.map((f) => f.name).join(", ").slice(0, 90)) + "</option>").join("") + "</select></div>" +
       zeroHtml + (miss.length ? '<div class="banner err">Required field(s) not mapped: <b>' + esc(miss.join(", ")) + "</b>. Files with this layout are excluded from reconciliation until you assign them. If the report truly does not contain this field, ask for a report that does — the app will not assume values.</div>" : '<div class="banner info">All required fields are mapped. The same mapping is reused for every file with this column layout.</div>') +
@@ -796,6 +796,7 @@
     $$("select[data-f]", el).forEach((s) => s.addEventListener("change", () => { const v = s.value; map[s.dataset.f] = !v ? null : v[0] === "c" ? { col: +v.slice(1) } : { meta: v.slice(1) }; S._draftMap = { key: g.key, map }; }));
     $("#map-reset", el).addEventListener("click", () => { S._draftMap = { key: g.key, map: R.autoMap(g.headers, g.sample.meta, g.side) }; saveMapping(g, S._draftMap.map, "re-detected"); });
     $("#map-save", el).addEventListener("click", () => saveMapping(g, (S._draftMap && S._draftMap.key === g.key) ? S._draftMap.map : map, "saved"));
+    const zhm = $("#zero-hide-map", el); if (zhm) zhm.addEventListener("click", () => { const h = zeroHidden(); for (const f of zeroFiles) h.add(f.id); lsSet(zeroKey(), Array.from(h)); toast("Warning hidden for these files."); render(); });
     const fa = $("#filt-auto", el);
     if (fa) fa.addEventListener("click", async () => {
       if (!canChange()) return;
