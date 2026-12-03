@@ -21,6 +21,8 @@
   const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } };
 
   const ICON = {
+    bell: '<path d="M12 22c1.1 0 2-.9 2-2h-4a2 2 0 0 0 2 2zm6-6v-5c0-3.07-1.64-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.63 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/>',
+    monitor: '<path d="M16.53 11.06L15.47 10l-4.88 4.88-2.12-2.12-1.06 1.06L10.59 17l5.94-5.94zM19 3h-1V1h-2v2H8V1H6v2H5c-1.11 0-1.99.9-1.99 2L3 19a2 2 0 0 0 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm0 16H5V8h14v11z"/>',
     users: '<path d="M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5c-1.66 0-3 1.34-3 3s1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5C6.34 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z"/>',
     dashboard: '<path d="M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z"/>',
     upload: '<path d="M5 20h14v-2H5v2zm7-18l-6 6h4v6h4V8h4l-6-6z"/>',
@@ -200,6 +202,7 @@
     S.stations = D.stations.map((s) => ({ id: s.id, code: s.code, siteNumber: s.siteNumber, name: s.name || "" }));
     const sd = D.settings.find((s) => s.id === "main");
     S.settings = Object.assign(JSON.parse(JSON.stringify(R.DEFAULT_SETTINGS)), sd ? sd.data : {});
+    const md = D.settings.find((s) => s.id === "monitor"); S.monitor = md && md.data ? md.data : null; S._mon = null;
     S.ov = { matches: D.matches, unmatches: D.unmatches, notes: D.notes.sort((a, b) => (a.ts || "").localeCompare(b.ts || "")), resolved: D.resolved };
     S.audit = D.audit.sort((a, b) => (a.ts || "").localeCompare(b.ts || ""));
     S.receipts = D.receipts; S.approvals = D.approvals; S.finals = D.finals;
@@ -366,11 +369,12 @@
 
   /* ======================= shell ======================= */
   const VIEWS = [
-    ["dashboard", "Dashboard", "dashboard"], ["upload", "Upload Reports", "upload"], ["mapping", "Data Mapping", "mapping"],
+    ["dashboard", "Dashboard", "dashboard"], ["monitor", "Report Monitoring", "monitor"], ["upload", "Upload Reports", "upload"], ["mapping", "Data Mapping", "mapping"],
     ["recon", "Reconciliation", "recon"], ["disc", "Discrepancy Monitoring", "disc"], ["recv", "Receivables Monitoring", "recv"],
     ["reports", "Reports", "reports"], ["bank", "Bank Statement", "recv"], ["settings", "Settings", "settings"], ["users", "User Management", "users"]
   ];
   function canView(k) {
+    if (k === "monitor") return true;
     if (!S.profile) return k !== "users";
     if (S.isAdmin) return true;
     return k !== "users" && k !== "bank" && (S.profile.tabs || []).includes(k);
@@ -389,11 +393,13 @@
       '<div class="main"><div class="topbar"><h1 id="vt"></h1><div class="spacer"></div>' +
       '<label class="f">Station <select id="f-station"' + (isFocal() ? " disabled" : "") + '>' + (isFocal() ? "" : '<option value="">All stations</option>') + stations.map((s) => '<option value="' + esc(s) + '"' + (S.filter.station === s ? " selected" : "") + ">" + esc(stationLabel(s)) + "</option>").join("") + "</select></label>" +
       '<label class="f">Period <select id="f-period"><option value="">All periods</option>' + periods.map((p) => '<option value="' + p + '"' + (S.filter.period === p ? " selected" : "") + ">" + monthName(p) + "</option>").join("") + "</select></label>" +
+      (S.demo ? "" : (() => { let n = 0; try { n = monNotifs().filter((x) => x.unread).length; } catch (e) { console.warn(e); } return '<button class="btn sm" id="bell" aria-label="Notifications' + (n ? ", " + n + " unread" : "") + '" title="Notifications" style="position:relative">' + ic("bell") + (n ? '<span style="position:absolute;top:-7px;right:-7px;background:var(--critical);color:#fff;border-radius:999px;font-size:10.5px;font-weight:700;padding:1px 6px">' + n + "</span>" : "") + "</button>"; })()) +
       ((S.store.mode === "shared" || S.store.mode === "cloud") && !S.demo ? '<button class="btn sm" id="refresh" title="Reload changes made by your team">Refresh</button>' : "") +
       '</div><div class="content" id="view"></div></div></div><div class="toasts" id="toasts"></div>';
     $$("[data-nav]").forEach((a) => a.addEventListener("click", (e) => { e.preventDefault(); go(a.dataset.nav); }));
     $("#f-station").addEventListener("change", (e) => { S.filter.station = e.target.value; S.rc.page = 0; render(); });
     $("#f-period").addEventListener("change", (e) => { S.filter.period = e.target.value; S.rc.page = 0; render(); });
+    const bl = $("#bell"); if (bl) bl.addEventListener("click", openNotifs);
     const rf = $("#refresh"); if (rf) rf.addEventListener("click", async () => { rf.disabled = true; await loadAll(); recompute(); render(); toast("Reloaded latest data."); });
     const so = $("#signout"); if (so) so.addEventListener("click", async () => { so.disabled = true; await window.Auth.signOut(); location.hash = ""; location.reload(); });
   }
@@ -403,7 +409,7 @@
     shell();
     keepToasts.forEach((t) => $("#toasts").appendChild(t));
     if (!canView(S.view)) { const nv = navViews(); S.view = nv.length ? nv[0][0] : "dashboard"; try { history.replaceState(null, "", "#" + S.view); } catch (e) { /* ignore */ } }
-    const V = { dashboard: vDashboard, upload: vUpload, mapping: vMapping, recon: vRecon, disc: vDisc, recv: vRecv, reports: vReports, settings: vSettings, users: vUsers, bank: vBank }[S.view] || vDashboard;
+    const V = { dashboard: vDashboard, upload: vUpload, mapping: vMapping, recon: vRecon, disc: vDisc, recv: vRecv, reports: vReports, settings: vSettings, users: vUsers, bank: vBank, monitor: vMonitor }[S.view] || vDashboard;
     const title = (VIEWS.find((x) => x[0] === S.view) || VIEWS[0])[1];
     $("#vt").textContent = title;
     const el = $("#view");
@@ -1734,6 +1740,7 @@
     }
     try { await loadAll(); } catch (e) { console.error(e); toast("Could not load saved data: " + e.message, "err"); }
     recompute();
+    try { await monLoadSeen(); } catch (e) { S.notifSeen = {}; }
     if (cloud && S.isCross) { try { await retagFiles(); } catch (e) { console.warn(e); } }
     const h = (location.hash || "").slice(1);
     if (VIEWS.some((v) => v[0] === h)) S.view = h;
@@ -1741,6 +1748,262 @@
     if (S.conn.memoryOnly) toast("Browser storage is unavailable — data will be lost when you close this page.", "err");
     window.addEventListener("hashchange", () => { const v = location.hash.slice(1); if (VIEWS.some((x) => x[0] === v) && v !== S.view) { S.view = v; render(); } });
   }
+  /* ======================= REPORT MONITORING ======================= */
+  const MON_DEFAULT = { calStart: "2026-05-01", remStart: "2026-12-01", dueSite: "12:00", dueLb: "12:00", second: 1, every: 1, threshold: 3, responsible: {}, exceptions: [], verified: [] };
+  const MON_T = { site: "Site Report", lb: "LandBank Report" };
+  const MON_ST = { ok: ["Uploaded", "good"], miss: ["Not yet uploaded", "critical"], pv: ["Pending verification", "warn"], exc: ["Exception / holiday", "neutral"], notdue: ["Not due yet", "neutral"] };
+  const MON_MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const monCfg = () => Object.assign({}, MON_DEFAULT, S.monitor || {});
+  const phToday = () => new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
+  const monAdd = (d, n) => new Date(Date.parse(d + "T00:00:00Z") + n * 86400000).toISOString().slice(0, 10);
+  const monDue = (d, type, cfg) => Date.parse(monAdd(d, 1) + "T" + ((type === "site" ? cfg.dueSite : cfg.dueLb) || "12:00") + ":00+08:00");
+  const monDate = (d) => MON_MON[+d.slice(5, 7) - 1] + " " + (+d.slice(8, 10)) + ", " + d.slice(0, 4);
+  function monTs(iso) { if (!iso) return ""; const d = new Date(Date.parse(iso) + 8 * 3600000); let h = d.getUTCHours(); const ap = h < 12 ? "AM" : "PM"; h = h % 12 || 12; return MON_MON[d.getUTCMonth()] + " " + d.getUTCDate() + ", " + h + ":" + String(d.getUTCMinutes()).padStart(2, "0") + " " + ap; }
+  function monSpan(ms) { const h = Math.floor(ms / 3600000); if (h < 1) return Math.max(1, Math.round(ms / 60000)) + " min"; if (h < 24) return h + " h"; const d = Math.floor(h / 24); return d + " day" + (d === 1 ? "" : "s"); }
+  function monSites() {
+    if (isFocal()) return [S.profile.site];
+    const a = (S.sitesList || []).map((s) => s.code);
+    return a.length ? a : Array.from(new Set(S.stations.map((s) => s.code))).sort();
+  }
+  const monName = (code) => { const s = (S.sitesList || []).find((x) => x.code === code); return s ? s.name : stationLabel(code); };
+  /** Every date written in a file name: 20260801, 08012026, "Aug 01, 2026" (a range like "20260507 to 20260517" gives two). */
+  function monFileDates(name) {
+    const out = new Set(), pad = (n) => String(n).padStart(2, "0"); let m;
+    const re1 = /(?:^|[^0-9])(20\d{2})(\d{2})(\d{2})(?![0-9])/g; while ((m = re1.exec(name))) if (+m[2] >= 1 && +m[2] <= 12 && +m[3] >= 1 && +m[3] <= 31) out.add(m[1] + "-" + m[2] + "-" + m[3]);
+    const re2 = /(?:^|[^0-9])(\d{2})(\d{2})(20\d{2})(?![0-9])/g; while ((m = re2.exec(name))) if (+m[1] >= 1 && +m[1] <= 12 && +m[2] >= 1 && +m[2] <= 31) out.add(m[3] + "-" + m[1] + "-" + m[2]);
+    const re3 = /(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+(\d{1,2}),?\s+(20\d{2})/gi; while ((m = re3.exec(name))) out.add(m[3] + "-" + pad(MON_MON.findIndex((x) => x.toLowerCase() === m[1].slice(0, 3).toLowerCase()) + 1) + "-" + pad(m[2]));
+    return Array.from(out).sort();
+  }
+  /** Which site/date/report-type each uploaded file covers. The reporting date comes from the file's own data (or its file name), never the upload date. */
+  function monIndex() {
+    if (S._mon && S._mon.r === S.result && S._mon.nf === S.files.length && S._mon.cfg === S.monitor) return S._mon;
+    const cfg = monCfg(), days = new Map(), idx = new Map(), unassigned = [];
+    for (const [side, recs] of [["site", S.site], ["lb", S.lb]]) for (const r of recs) { if (!r.fileId || !r.station || !r.date) continue; let s = days.get(r.fileId); if (!s) days.set(r.fileId, (s = new Set())); s.add(r.station + "|" + r.date); }
+    const verified = new Set(cfg.verified || []);
+    for (const f of S.files) {
+      const recDays = days.get(f.id), fds = monFileDates(f.name || ""), fd = fds.length === 1 ? fds[0] : "", keys = [];
+      let pending = "";
+      if (recDays && recDays.size) {
+        const recDates = new Set(Array.from(recDays).map((k) => k.split("|")[1]));
+        if (fds.length > 1) { for (const k of recDays) { const d = k.split("|")[1]; if (d >= fds[0] && d <= fds[fds.length - 1]) keys.push(k); } if (!keys.length) { for (const k of recDays) keys.push(k); pending = "The dates in the file name are not in the file's data"; } }
+        else if (fd && recDates.has(fd)) { const near = [monAdd(fd, -1), monAdd(fd, 1)]; for (const k of recDays) { const d = k.split("|")[1]; if (d === fd || !near.includes(d)) keys.push(k); } }
+        else { for (const k of recDays) keys.push(k); if (fd) pending = "The date in the file name (" + monDate(fd) + ") is not in the file's data"; }
+      } else {
+        const st = (S.fileSite && S.fileSite[f.id] && S.fileSite[f.id] !== "unassigned" ? S.fileSite[f.id] : "") || (((f.name || "").match(/\d{2}SH\d{3}/i) || [""])[0]).toUpperCase();
+        if (!st || !fd) { unassigned.push(f); continue; }
+        keys.push(st + "|" + fd); pending = (f._missing && f._missing.length) ? "Column mapping not confirmed, so its data could not be read" : "No transactions could be read from the file";
+      }
+      if (pending && verified.has(f.id)) pending = "";
+      for (const k of keys) {
+        const key = k + "|" + f.side; let e = idx.get(key); if (!e) idx.set(key, (e = { files: [] }));
+        e.files.push({ id: f.id, name: f.name, at: f.uploadedAt || "", by: who(f), pending });
+      }
+    }
+    S._mon = { r: S.result, nf: S.files.length, cfg: S.monitor, idx, unassigned };
+    return S._mon;
+  }
+  function monResp(site, type, cfg) {
+    const r = ((cfg.responsible || {})[site] || {})[type];
+    if (r && r.id) return r;
+    const u = (S.monUsers || []).find((x) => x.role === "site_focal" && x.site === site && x.active);
+    if (u) return { id: u.id, name: u.full_name || u.email };
+    if (S.profile && S.profile.role === "site_focal" && S.profile.site === site) return { id: S.profile.id, name: S.profile.full_name || S.profile.email };
+    return { id: "", name: "Site Focal" };
+  }
+  /** One row per site × reporting date × report type, with its status. */
+  function monRows(o) {
+    o = o || {}; const cfg = monCfg(), { idx } = monIndex(), now = Date.now(), today = phToday();
+    const exc = new Map(); for (const x of cfg.exceptions || []) exc.set((x.site || "*") + "|" + x.date, x);
+    const from = o.from && o.from > cfg.calStart ? o.from : cfg.calStart, to = o.to && o.to < today ? o.to : today, rows = [];
+    for (const site of o.sites || monSites()) for (let d = from; d <= to; d = monAdd(d, 1)) for (const type of o.types || ["site", "lb"]) {
+      const e = idx.get(site + "|" + d + "|" + type), due = monDue(d, type, cfg), x = exc.get(site + "|" + d) || exc.get("*|" + d);
+      const good = e ? e.files.filter((f) => !f.pending) : [], first = good.slice().sort((a, b) => a.at.localeCompare(b.at))[0];
+      let st = first ? "ok" : e ? "pv" : x ? "exc" : now > due ? "miss" : "notdue";
+      if (x && !first) st = "exc";
+      const late = first && d >= cfg.remStart && first.at ? Date.parse(first.at) - due : null;
+      rows.push({ site, date: d, type, st, due, files: e ? e.files : [], first, late, exc: x, resp: monResp(site, type, cfg), overdue: st === "miss" ? now - due : 0, rem: d >= cfg.remStart });
+    }
+    return rows;
+  }
+  function monSummary(rows) {
+    const exp = rows.filter((r) => r.st === "ok" || r.st === "miss" || r.st === "pv"), ok = exp.filter((r) => r.st === "ok").length;
+    return { exp: exp.length, ok, miss: exp.filter((r) => r.st === "miss").length, pv: exp.filter((r) => r.st === "pv").length, pct: exp.length ? (ok / exp.length) * 100 : 100 };
+  }
+  const monPct = (s) => (s.exp ? (Math.round(s.pct * 10) / 10).toFixed(1).replace(/\.0$/, "") + "%" : "—");
+  /** In-app notifications for the signed-in user, worked out from the current upload status. */
+  function monNotifs() {
+    const cfg = monCfg(), today = phToday(), from = cfg.remStart > monAdd(today, -60) ? cfg.remStart : monAdd(today, -60);
+    if (today < cfg.remStart) return [];
+    const rows = monRows({ from }), meId = S.me && S.me.id, out = [], admin = !S.profile || S.isAdmin, cross = !S.profile || S.isCross, now = Date.now();
+    const mine = rows.filter((r) => r.st === "miss" && (!S.profile ? false : r.resp.id ? r.resp.id === meId : isFocal() && r.site === S.profile.site));
+    const g = new Map(); for (const r of mine) { const k = r.site + "|" + r.date; if (!g.has(k)) g.set(k, []); g.get(k).push(r); }
+    for (const [k, rs] of g) {
+      const r = rs[0], days = Math.floor((now - Math.min.apply(null, rs.map((x) => x.due))) / 86400000);
+      const round = days < (cfg.second || 1) ? 1 : 2 + Math.floor((days - (cfg.second || 1)) / Math.max(1, cfg.every || 1));
+      out.push({ id: "m|" + k + "|" + round, kind: "miss", site: r.site, date: r.date, title: (rs.length > 1 ? "Site Report and LandBank Report" : MON_T[r.type]) + " missing", text: monName(r.site) + " · reporting date " + monDate(r.date), sub: "Overdue since " + monTs(new Date(Math.min.apply(null, rs.map((x) => x.due))).toISOString()) + " · reminder " + round, ts: now });
+    }
+    for (const r of rows) {
+      if (r.st !== "ok" || !r.first || !r.first.at || now - Date.parse(r.first.at) > 7 * 86400000) continue;
+      const lateTxt = r.late > 0 ? "late by " + monSpan(r.late) : "on time";
+      if (isFocal() || (S.profile && r.resp.id === meId)) out.push({ id: "r|" + r.site + "|" + r.date + "|" + r.type, kind: "ok", site: r.site, date: r.date, title: MON_T[r.type] + " received ✓", text: monName(r.site) + " · reporting date " + monDate(r.date), sub: "Recognized " + monTs(r.first.at) + " · " + lateTxt + " · reminders stopped", ts: Date.parse(r.first.at) });
+      else if (cross && r.late > 0) out.push({ id: "u|" + r.site + "|" + r.date + "|" + r.type, kind: "ok", site: r.site, date: r.date, title: "Previously missing, now uploaded", text: monName(r.site) + " · " + MON_T[r.type] + " · " + monDate(r.date), sub: "Uploaded " + monTs(r.first.at) + " by " + r.first.by + " · " + lateTxt, ts: Date.parse(r.first.at) });
+    }
+    if (cross) {
+      const per = {}; for (const r of rows) if (r.st === "miss") (per[r.site] = per[r.site] || []).push(r);
+      for (const s in per) if (per[s].length >= (cfg.threshold || 3)) out.push({ id: "t|" + s + "|" + today + "|" + per[s].length, kind: "alert", site: s, title: monName(s) + ": " + per[s].length + " reports outstanding", text: "Responsible: " + Array.from(new Set(per[s].map((r) => r.resp.name))).join(", "), sub: "Oldest: " + monDate(per[s][0].date), ts: now });
+      if (admin) for (const r of rows) if (r.st === "pv") out.push({ id: "p|" + r.site + "|" + r.date + "|" + r.type, kind: "pv", site: r.site, date: r.date, title: "Upload needs verification", text: monName(r.site) + " · " + MON_T[r.type] + " · " + monDate(r.date), sub: r.files.map((f) => f.pending).filter(Boolean)[0] || "", ts: now });
+    }
+    const seen = (S.notifSeen || {});
+    for (const n of out) n.unread = !seen[n.id];
+    return out.sort((a, b) => (b.unread - a.unread) || b.ts - a.ts);
+  }
+  async function monLoadSeen() {
+    S.notifSeen = {};
+    if (S.profile) { try { const r = await window.Auth.rest("user_state?select=data&user_id=eq." + S.profile.id); S.notifSeen = (((r.data || [])[0] || {}).data || {}).seen || {}; } catch (e) { S.notifSeen = lsGet("doeRecon.seen." + S.profile.id, {}); } }
+    else S.notifSeen = lsGet("doeRecon.seen", {});
+  }
+  async function monMarkSeen(ids) {
+    const now = new Date().toISOString(); for (const id of ids) S.notifSeen[id] = now;
+    const ks = Object.keys(S.notifSeen).sort((a, b) => S.notifSeen[b].localeCompare(S.notifSeen[a])); for (const k of ks.slice(800)) delete S.notifSeen[k];
+    if (S.profile) { try { await window.Auth.rest("user_state?on_conflict=user_id", { method: "POST", headers: { Prefer: "resolution=merge-duplicates,return=minimal" }, body: { user_id: S.profile.id, data: { seen: S.notifSeen }, updated_at: now } }); } catch (e) { lsSet("doeRecon.seen." + S.profile.id, S.notifSeen); } }
+    else lsSet("doeRecon.seen", S.notifSeen);
+  }
+  function openNotifs() {
+    const ns = monNotifs(), cls = { miss: "critical", ok: "good", alert: "warn", pv: "warn" };
+    const m = modal('<div class="mh"><h3>Notifications</h3><span class="spacer"></span>' + (ns.some((n) => n.unread) ? '<button class="btn sm" id="nt-all">Mark all read</button>' : "") + '</div><div class="mb" style="max-height:65vh;overflow:auto">' +
+      (ns.length ? ns.map((n) => '<div class="ntf' + (n.unread ? " unread" : "") + '" data-nid="' + esc(n.id) + '" style="border:1px solid var(--line);border-left:4px solid var(--' + cls[n.kind] + ');border-radius:8px;padding:10px 12px;margin-bottom:8px;cursor:pointer;background:' + (n.unread ? "var(--surface)" : "var(--surface-2)") + '"><div class="row" style="gap:8px"><b>' + esc(n.title) + "</b>" + (n.unread ? '<span class="chip info">New</span>' : "") + '</div><div class="small">' + esc(n.text) + '</div><div class="small muted">' + esc(n.sub) + "</div></div>").join("") :
+        '<div class="empty small">No notifications.' + (phToday() < monCfg().remStart ? " Reminders start " + monDate(monCfg().remStart) + "." : "") + "</div>") +
+      '</div><div class="mf"><button class="btn" data-close>Close</button></div>');
+    const all = $("#nt-all", m.el); if (all) all.addEventListener("click", async () => { await monMarkSeen(ns.map((n) => n.id)); m.close(); render(); });
+    $$("[data-nid]", m.el).forEach((d) => d.addEventListener("click", async () => {
+      const n = ns.find((x) => x.id === d.dataset.nid); await monMarkSeen([n.id]); m.close();
+      S.mon = Object.assign(monState(), { tab: n.kind === "pv" ? "missing" : "overview", site: n.site || "", from: n.date || "", to: n.date || "" }); if (n.kind === "alert") { S.mon.from = monCfg().remStart; S.mon.to = ""; S.mon.tab = "missing"; }
+      go("monitor");
+    }));
+  }
+  const monState = () => (S.mon = S.mon || { tab: "overview", site: "", from: "", to: "", type: "", status: "", page: 0, month: phToday().slice(0, 7), sel: "" });
+  function monChip(st, extra) { return '<span class="chip ' + MON_ST[st][1] + '">' + esc(MON_ST[st][0]) + (extra ? " · " + esc(extra) : "") + "</span>"; }
+  function monTimely(r) { if (r.st !== "ok") return ""; if (!r.rem) return '<span class="small muted">Before go-live</span>'; return r.late > 0 ? '<span class="chip warn">Late · ' + monSpan(r.late) + "</span>" : '<span class="chip good">On time</span>'; }
+  function vMonitor(el) {
+    const M = monState(), cfg = monCfg(), today = phToday(), cross = !S.profile || S.isCross, admin = !S.profile || S.isAdmin;
+    if (S.profile && S.isAdmin && !S.monUsers && !S._monUsersLoading) { S._monUsersLoading = true; window.Auth.admin("list").then((d) => { S.monUsers = (d && d.users) || d || []; S._mon = null; render(); }).catch(() => { S.monUsers = []; }); }
+    const sites = monSites().filter((s) => !M.site || s === M.site);
+    const all = monRows({ sites, from: M.from, to: M.to, types: M.type ? [M.type] : null });
+    const sum = monSummary(all);
+    const per = sites.map((s) => { const rs = all.filter((r) => r.site === s); return { s, site: monSummary(rs.filter((r) => r.type === "site")), lb: monSummary(rs.filter((r) => r.type === "lb")), both: monSummary(rs), resp: monResp(s, "site", cfg).name }; });
+    const live = monRows({ sites, from: cfg.remStart }).filter((r) => r.st === "miss");
+    const { unassigned } = monIndex();
+    const tabs = [["overview", "Overview"], ["site", "Site Reports"], ["lb", "LandBank Reports"], ["calendar", "Calendar"], ["missing", "Missing only (" + N(sum.miss) + ")"]];
+    const filt = '<div class="card gap16"><div class="bd row" style="gap:10px;flex-wrap:wrap;align-items:center">' +
+      (cross ? '<label class="small muted">Site <select id="mn-site"><option value="">All sites</option>' + monSites().map((s) => '<option value="' + esc(s) + '"' + (M.site === s ? " selected" : "") + ">" + esc(monName(s)) + "</option>").join("") + "</select></label>" : '<span class="small"><b>' + esc(monName(S.profile.site)) + '</b> <span class="muted">(your branch)</span></span>') +
+      '<label class="small muted">Reporting date <input type="date" id="mn-from" min="' + cfg.calStart + '" value="' + esc(M.from) + '"> – <input type="date" id="mn-to" value="' + esc(M.to) + '"></label>' +
+      '<label class="small muted">Report type <select id="mn-type"><option value="">Both</option><option value="site"' + (M.type === "site" ? " selected" : "") + '>Site Report</option><option value="lb"' + (M.type === "lb" ? " selected" : "") + ">LandBank Report</option></select></label>" +
+      '<label class="small muted">Status <select id="mn-status"><option value="">All</option>' + ["ok", "miss", "pv", "exc"].map((k) => '<option value="' + k + '"' + (M.status === k ? " selected" : "") + ">" + MON_ST[k][0] + "</option>").join("") + "</select></label>" +
+      (M.from || M.to || M.site || M.type || M.status ? '<button class="btn sm ghost" id="mn-clr">Clear</button>' : "") + '<span class="grow"></span>' +
+      (admin ? '<button class="btn sm" id="mn-set">' + ic("settings") + "Monitoring settings</button>" : "") + '<button class="btn sm" id="mn-xl">' + ic("dl") + "Export</button></div></div>";
+    const banner = today < cfg.remStart ? '<div class="banner info">Reminders start ' + monDate(cfg.remStart) + ". Dates from " + monDate(cfg.calStart) + " are tracked on this page.</div>" :
+      '<div class="banner ' + (live.length ? "err" : "info") + '"><b>Since go-live (' + monDate(cfg.remStart) + "):</b> " + (live.length ? N(live.length) + " report(s) overdue" + (cross ? " across " + new Set(live.map((r) => r.site)).size + " site(s)" : "") + ". Reminders are being sent to the responsible Site Focal." : "every report that is due has been uploaded.") + " Missing dates before " + monDate(cfg.remStart) + " are shown but send no reminders.</div>";
+    let body = "";
+    const rowsFor = (list) => list.filter((r) => !M.status || r.st === M.status);
+    if (M.tab === "overview") {
+      const miss = all.filter((r) => r.st === "miss").sort((a, b) => b.date.localeCompare(a.date) || a.site.localeCompare(b.site));
+      body = '<div class="grid g4 gap16">' +
+        '<div class="card kpi"><div class="lb">Site Reports uploaded</div><div class="v">' + N(per.reduce((a, p) => a + p.site.ok, 0)) + ' <span class="muted" style="font-size:15px">/ ' + N(per.reduce((a, p) => a + p.site.exp, 0)) + '</span></div><div class="s">' + (M.type === "lb" ? "filtered out" : "expected so far") + "</div></div>" +
+        '<div class="card kpi"><div class="lb">LandBank Reports uploaded</div><div class="v">' + N(per.reduce((a, p) => a + p.lb.ok, 0)) + ' <span class="muted" style="font-size:15px">/ ' + N(per.reduce((a, p) => a + p.lb.exp, 0)) + '</span></div><div class="s">' + (M.type === "site" ? "filtered out" : "expected so far") + "</div></div>" +
+        '<div class="card kpi"><div class="lb">Missing reports</div><div class="v" style="color:var(--critical-ink)">' + N(sum.miss) + '</div><div class="s">' + (sum.pv ? N(sum.pv) + " pending verification" : "on " + N(new Set(all.filter((r) => r.st === "miss").map((r) => r.date)).size) + " date(s)") + "</div></div>" +
+        '<div class="card kpi"><div class="lb">Overall completeness</div><div class="v">' + monPct(sum) + '</div><div class="s">' + N(sum.ok) + " of " + N(sum.exp) + " expected reports</div></div></div>" +
+        '<div class="grid g2 gap16"><div class="card"><div class="hd"><h3>Completeness by branch</h3><span class="sub">most pending first</span></div><div class="bd flush"><div class="tbl-wrap"><table class="t"><thead><tr><th>Site</th><th class="n">Site Reports</th><th class="n">LandBank Reports</th><th class="n">Missing</th><th>Responsible</th></tr></thead><tbody>' +
+        per.slice().sort((a, b) => b.both.miss - a.both.miss).map((p) => "<tr><td>" + esc(monName(p.s)) + '</td><td class="n">' + monPct(p.site) + '</td><td class="n">' + monPct(p.lb) + '</td><td class="n">' + (p.both.miss ? "<b>" + N(p.both.miss) + "</b>" : "0") + "</td><td>" + esc(p.resp) + "</td></tr>").join("") + "</tbody></table></div></div></div>" +
+        '<div class="card"><div class="hd"><h3>Missing reports</h3><span class="sub">latest first</span></div><div class="bd flush"><div class="tbl-wrap" style="max-height:360px"><table class="t"><thead><tr><th>Branch</th><th>Reporting date</th><th>Missing</th><th>Responsible</th><th class="n">Overdue</th>' + (admin ? "<th></th>" : "") + "</tr></thead><tbody>" +
+        (miss.length ? miss.slice(0, 200).map((r) => "<tr><td>" + esc(monName(r.site)) + "</td><td>" + monDate(r.date) + '</td><td><span class="chip critical">' + MON_T[r.type] + "</span></td><td>" + esc(r.resp.name) + '</td><td class="n">' + monSpan(r.overdue) + (r.rem ? "" : ' <span class="muted small">· no reminder</span>') + "</td>" + (admin ? '<td><button class="btn sm ghost" data-mexc="' + esc(r.site + "|" + r.date) + '">Exception</button></td>' : "") + "</tr>").join("") : '<tr><td colspan="6"><div class="empty small">Nothing missing in this view.</div></td></tr>') +
+        "</tbody></table></div></div></div></div>" +
+        (admin && unassigned.length ? '<div class="banner info">' + N(unassigned.length) + " uploaded file(s) could not be linked to a site and reporting date (no station or date found): " + esc(unassigned.slice(0, 5).map((f) => f.name).join(", ")) + (unassigned.length > 5 ? "…" : "") + "</div>" : "") +
+        monTable(rowsFor(all), M, admin, true);
+    } else if (M.tab === "site" || M.tab === "lb") body = monTable(rowsFor(all.filter((r) => r.type === M.tab)), M, admin, false);
+    else if (M.tab === "missing") body = monTable(all.filter((r) => r.st === "miss" || r.st === "pv"), M, admin, false);
+    else body = monCalendar(M, cfg, admin);
+    el.innerHTML = banner + filt + '<div class="tabs" style="margin-bottom:14px">' + tabs.map(([k, t]) => '<button data-mtab="' + k + '" class="' + (M.tab === k ? "on" : "") + '">' + esc(t) + "</button>").join("") + "</div>" + body;
+    $$("[data-mtab]", el).forEach((b) => b.addEventListener("click", () => { M.tab = b.dataset.mtab; M.page = 0; render(); }));
+    [["#mn-site", "site"], ["#mn-from", "from"], ["#mn-to", "to"], ["#mn-type", "type"], ["#mn-status", "status"]].forEach(([id, k]) => { const i = $(id, el); if (i) i.addEventListener("change", (e) => { M[k] = e.target.value; M.page = 0; render(); }); });
+    const c = $("#mn-clr", el); if (c) c.addEventListener("click", () => { Object.assign(M, { site: "", from: "", to: "", type: "", status: "", page: 0 }); render(); });
+    const st = $("#mn-set", el); if (st) st.addEventListener("click", monSettings);
+    $$("[data-mexc]", el).forEach((b) => b.addEventListener("click", () => { const [s, d] = b.dataset.mexc.split("|"); monAddException(s, d); }));
+    $$("[data-mver]", el).forEach((b) => b.addEventListener("click", () => monVerify(b.dataset.mver)));
+    $$("[data-mpg]", el).forEach((b) => b.addEventListener("click", () => { M.page += +b.dataset.mpg; render(); }));
+    $$("[data-mmon]", el).forEach((b) => b.addEventListener("click", () => { const d = new Date(Date.parse(M.month + "-01T00:00:00Z")); d.setUTCMonth(d.getUTCMonth() + +b.dataset.mmon); M.month = d.toISOString().slice(0, 7); M.sel = ""; render(); }));
+    $$("[data-mday]", el).forEach((b) => b.addEventListener("click", () => { M.sel = b.dataset.mday; render(); }));
+    $("#mn-xl", el).addEventListener("click", async () => {
+      const rows = M.tab === "missing" ? all.filter((r) => r.st === "miss" || r.st === "pv") : M.tab === "site" || M.tab === "lb" ? rowsFor(all.filter((r) => r.type === M.tab)) : rowsFor(all);
+      const ws = XLSX.utils.aoa_to_sheet([["Site", "Station code", "Reporting date", "Report type", "Status", "Uploaded by", "Uploaded at", "Timeliness", "Responsible", "Overdue (days)", "Files"]].concat(rows.map((r) => [monName(r.site), r.site, r.date, MON_T[r.type], MON_ST[r.st][0], r.first ? r.first.by : "", r.first ? monTs(r.first.at) : "", r.st === "ok" ? (!r.rem ? "Before go-live" : r.late > 0 ? "Late (" + monSpan(r.late) + ")" : "On time") : "", r.resp.name, r.st === "miss" ? Math.floor(r.overdue / 86400000) : "", r.files.map((f) => f.name).join("; ")])));
+      ws["!cols"] = [{ wch: 14 }, { wch: 9 }, { wch: 11 }, { wch: 16 }, { wch: 20 }, { wch: 18 }, { wch: 18 }, { wch: 14 }, { wch: 16 }, { wch: 9 }, { wch: 40 }];
+      const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, "Report monitoring");
+      await saveFile("Report_Monitoring_" + today + ".xlsx", new Blob([XLSX.write(wb, { type: "array", bookType: "xlsx" })]));
+    });
+  }
+  function monTable(rows, M, admin, compact) {
+    const list = rows.slice().sort((a, b) => b.date.localeCompare(a.date) || a.site.localeCompare(b.site) || a.type.localeCompare(b.type));
+    const PG = 100, pages = Math.max(1, Math.ceil(list.length / PG)); M.page = Math.min(Math.max(0, M.page || 0), pages - 1);
+    return '<div class="card"><div class="hd"><h3>' + (compact ? "All reporting dates" : "Reporting dates") + '</h3><span class="sub">' + N(list.length) + ' row(s) · one per site, date and report type</span></div><div class="bd flush"><div class="tbl-wrap" style="max-height:62vh"><table class="t"><thead><tr><th>Site</th><th>Reporting date</th><th>Report type</th><th>Status</th><th>Uploaded by</th><th>Uploaded at</th><th>Timeliness</th><th>Responsible</th>' + (admin ? "<th></th>" : "") + "</tr></thead><tbody>" +
+      (list.length ? list.slice(M.page * PG, M.page * PG + PG).map((r) => "<tr><td>" + esc(monName(r.site)) + '</td><td style="white-space:nowrap">' + monDate(r.date) + "</td><td>" + MON_T[r.type] + "</td><td>" + monChip(r.st, r.st === "miss" ? monSpan(r.overdue) : "") + (r.st === "pv" ? '<div class="small muted">' + esc(r.files.map((f) => f.pending).filter(Boolean)[0] || "") + "</div>" : "") + (r.st === "exc" && r.exc.note ? '<div class="small muted">' + esc(r.exc.note) + "</div>" : "") + "</td><td>" + esc(r.first ? r.first.by : "") + '</td><td class="small" style="white-space:nowrap">' + esc(r.first ? monTs(r.first.at) : "") + "</td><td>" + monTimely(r) + "</td><td>" + esc(r.resp.name) + "</td>" +
+        (admin ? "<td>" + (r.st === "pv" ? '<button class="btn sm" data-mver="' + esc(r.files.filter((f) => f.pending).map((f) => f.id).join(",")) + '">Verify</button>' : r.st === "miss" ? '<button class="btn sm ghost" data-mexc="' + esc(r.site + "|" + r.date) + '">Exception</button>' : "") + "</td>" : "") + "</tr>").join("") : '<tr><td colspan="9"><div class="empty small">No reporting dates in this view.</div></td></tr>') +
+      "</tbody></table></div>" + (pages > 1 ? '<div class="row" style="padding:8px 12px;gap:8px"><button class="btn sm" data-mpg="-1"' + (M.page ? "" : " disabled") + '>Previous</button><span class="small muted">Page ' + (M.page + 1) + " of " + pages + '</span><button class="btn sm" data-mpg="1"' + (M.page < pages - 1 ? "" : " disabled") + ">Next</button></div>" : "") + "</div></div>";
+  }
+  function monCalendar(M, cfg, admin) {
+    const first = M.month + "-01", start = new Date(Date.parse(first + "T00:00:00Z")), dim = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 0)).getUTCDate(), lead = (start.getUTCDay() + 6) % 7;
+    const sites = monSites().filter((s) => !M.site || s === M.site), rows = monRows({ sites, from: first, to: M.month + "-" + String(dim).padStart(2, "0") });
+    const by = new Map(rows.map((r) => [r.site + "|" + r.date + "|" + r.type, r]));
+    const col = { ok: "#2e9e3e", miss: "#d03b3b", pv: "#fab219", exc: "#bdbdb6", notdue: "#d9d9d3" };
+    const pill = (r) => '<span style="flex:1;text-align:center;border-radius:3px;font-size:9.5px;font-weight:700;color:#fff;padding:1px 0;background:' + (r ? col[r.st] : "#ececE6") + '">' + (r && r.type === "lb" ? "L" : "S") + "</span>";
+    const cal = (s) => { let h = ""; for (let i = 0; i < lead; i++) h += "<div></div>"; for (let d = 1; d <= dim; d++) { const ds = M.month + "-" + String(d).padStart(2, "0"), rs = by.get(s + "|" + ds + "|site"), rl = by.get(s + "|" + ds + "|lb"), bad = (rs && rs.st === "miss") || (rl && rl.st === "miss"), sel = M.sel === s + "|" + ds;
+      h += '<button data-mday="' + s + "|" + ds + '" aria-label="' + esc(monName(s) + " " + monDate(ds)) + '" style="border:' + (sel ? "2px solid #12355b" : "1px solid " + (bad ? "#efc0c0" : "#ececE6")) + ";background:" + (bad ? "#fdf3f3" : "#fff") + ';border-radius:6px;padding:3px 4px;min-height:38px;cursor:pointer;text-align:left;font:inherit"><div style="font-size:11px;font-weight:600;color:#52514e">' + d + '</div><div style="display:flex;gap:3px;margin-top:3px">' + (rs || rl ? pill(rs || { st: "notdue", type: "site" }) + pill(rl || { st: "notdue", type: "lb" }) : "") + "</div></button>"; }
+      const sm = monSummary(rows.filter((r) => r.site === s));
+      return '<div class="card" style="padding:12px"><div class="row" style="justify-content:space-between;margin-bottom:8px"><b>' + esc(monName(s)) + '</b><span class="small muted">' + (sm.miss ? N(sm.miss) + " missing" : sm.exp ? "All due reports in" : "") + '</span></div><div style="display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px;font-size:11px;color:#7d7c76;text-align:center;margin-bottom:4px"><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span><span>Sun</span></div><div style="display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px">' + h + "</div></div>"; };
+    let detail = '<div class="empty small">Click a day to see its details.</div>';
+    if (M.sel) { const [s, d] = M.sel.split("|"); detail = "<h3 style=\"margin:0 0 10px\">" + esc(monName(s)) + " · " + monDate(d) + "</h3>" + ["site", "lb"].map((t) => { const r = by.get(s + "|" + d + "|" + t); if (!r) return ""; return '<div style="border:1px solid var(--line);border-radius:8px;padding:10px;margin-bottom:8px"><div class="row" style="justify-content:space-between"><b>' + MON_T[t] + "</b>" + monChip(r.st) + '</div><div class="small muted" style="margin-top:4px">' + (r.first ? "Uploaded " + esc(monTs(r.first.at)) + " by " + esc(r.first.by) + " · " + (r.rem ? (r.late > 0 ? "late by " + monSpan(r.late) : "on time") : "before go-live") : r.st === "miss" ? "Overdue " + monSpan(r.overdue) + " · responsible: " + esc(r.resp.name) + (r.rem ? "" : " · no reminders (before go-live)") : r.st === "notdue" ? "Due " + esc(monTs(new Date(r.due).toISOString())) : r.st === "exc" ? esc(r.exc.note || "Marked as exception") : "") + "</div>" + (r.files.length ? '<div class="small">' + r.files.map((f) => esc(f.name)).join("<br>") + "</div>" : "") + "</div>"; }).join("") + (admin && (by.get(s + "|" + d + "|site") || {}).st !== "exc" ? '<button class="btn sm ghost" data-mexc="' + esc(M.sel) + '">Mark as exception or holiday</button>' : ""); }
+    return '<div class="row" style="gap:10px;margin-bottom:12px;flex-wrap:wrap"><button class="btn sm" data-mmon="-1">‹ Previous</button><b style="min-width:130px;text-align:center">' + MON_MON[start.getUTCMonth()] + " " + start.getUTCFullYear() + '</b><button class="btn sm" data-mmon="1">Next ›</button><span class="small muted">S = Site Report, L = LandBank Report · <span style="color:#2e9e3e">■</span> uploaded <span style="color:#d03b3b">■</span> not yet uploaded <span style="color:#fab219">■</span> pending verification <span style="color:#bdbdb6">■</span> exception / not due</span></div>' +
+      '<div class="row" style="gap:16px;align-items:flex-start;flex-wrap:wrap"><div style="flex:999 1 620px;min-width:0;display:grid;grid-template-columns:repeat(' + (sites.length > 1 ? 2 : 1) + ',minmax(0,1fr));gap:16px">' + sites.map(cal).join("") + '</div><div class="card" style="flex:1 1 280px;padding:14px">' + detail + "</div></div>";
+  }
+  async function monSaveCfg(cfg, what) {
+    S.monitor = cfg; S._mon = null;
+    if (await put("settings", "monitor", { data: cfg })) { await audit("MONITOR_SETTINGS", what); render(); return true; }
+    return false;
+  }
+  async function monAddException(site, date) {
+    const p = confirmBox("Mark " + monDate(date) + " as an exception?", "<p>No report will be expected for this date, and it will not count as missing or send reminders.</p><label class=\"small muted\">Applies to</label><select id=\"mx-scope\" style=\"width:100%\"><option value=\"" + esc(site) + "\">" + esc(monName(site)) + " only</option><option value=\"*\">All sites (e.g. holiday)</option></select>", "Mark as exception", { reason: "Reason (e.g. station closed, holiday)" });
+    let scope = site; const sel = document.querySelector("#mx-scope"); if (sel) sel.addEventListener("change", (e) => { scope = e.target.value; });
+    const ok = await p; if (!ok) return;
+    const cfg = monCfg();
+    cfg.exceptions = (cfg.exceptions || []).filter((x) => !(x.date === date && (x.site || "*") === scope)).concat([{ date, site: scope, note: ok.reason || "" }]);
+    await monSaveCfg(cfg, "Marked " + monDate(date) + " as exception for " + (scope === "*" ? "all sites" : monName(scope)) + ": " + (ok.reason || ""));
+  }
+  async function monVerify(ids) {
+    const fl = ids.split(",").map((id) => S.files.find((f) => f.id === id)).filter(Boolean);
+    const ok = await confirmBox("Verify upload?", "<p>Count " + fl.map((f) => "<b>" + esc(f.name) + "</b>").join(", ") + " as uploaded for its reporting date even though the app could not confirm it from the file's data.</p>", "Verify");
+    if (!ok) return; const cfg = monCfg(); cfg.verified = Array.from(new Set((cfg.verified || []).concat(fl.map((f) => f.id))));
+    await monSaveCfg(cfg, "Verified upload " + fl.map((f) => f.name).join(", "));
+  }
+  function monSettings() {
+    const cfg = monCfg(), sites = monSites(), users = (S.monUsers || []).filter((u) => u.active && u.role !== "hr_admin");
+    const opt = (site, t) => { const cur = monResp(site, t, cfg); return '<select data-resp="' + site + "|" + t + '">' + users.map((u) => '<option value="' + esc(u.id) + '"' + (u.id === cur.id ? " selected" : "") + ">" + esc((u.full_name || u.email) + (u.site ? " · " + u.site : "")) + "</option>").join("") + (users.some((u) => u.id === cur.id) ? "" : '<option value="" selected>' + esc(cur.name) + "</option>") + "</select>"; };
+    const m = modal('<div class="mh"><h3>Monitoring settings</h3></div><div class="mb"><div class="form">' +
+      '<div class="grid g2" style="gap:10px"><div><label>Calendar &amp; monitoring start</label><input type="date" id="ms-cal" value="' + cfg.calStart + '"></div><div><label>Reminders start (go-live)</label><input type="date" id="ms-rem" value="' + cfg.remStart + '"></div>' +
+      '<div><label>Site Report due (next day, time)</label><input type="time" id="ms-ds" value="' + cfg.dueSite + '"></div><div><label>LandBank Report due (next day, time)</label><input type="time" id="ms-dl" value="' + cfg.dueLb + '"></div>' +
+      '<div><label>2nd reminder after (days)</label><input type="number" min="1" id="ms-2" value="' + cfg.second + '"></div><div><label>Then every (days)</label><input type="number" min="1" id="ms-e" value="' + cfg.every + '"></div>' +
+      '<div><label>Alert admins and HR when a branch has at least</label><input type="number" min="1" id="ms-t" value="' + cfg.threshold + '"></div></div>' +
+      '<h4 style="margin:16px 0 6px">Responsible person (gets reminders)</h4><table class="t"><thead><tr><th>Site</th><th>Site Report</th><th>LandBank Report</th></tr></thead><tbody>' + sites.map((s) => "<tr><td>" + esc(monName(s)) + "</td><td>" + opt(s, "site") + "</td><td>" + opt(s, "lb") + "</td></tr>").join("") + "</tbody></table>" +
+      '<h4 style="margin:16px 0 6px">Exceptions &amp; holidays</h4>' + ((cfg.exceptions || []).length ? '<table class="t"><tbody>' + cfg.exceptions.slice().sort((a, b) => b.date.localeCompare(a.date)).map((x, i) => "<tr><td>" + monDate(x.date) + "</td><td>" + esc(x.site === "*" ? "All sites" : monName(x.site)) + '</td><td class="small">' + esc(x.note || "") + '</td><td><button class="btn sm ghost" data-xrm="' + esc(x.date + "|" + x.site) + '">Remove</button></td></tr>').join("") + "</tbody></table>" : '<div class="small muted">None. Use “Exception” on a missing date, or add one here:</div>') +
+      '<div class="row" style="gap:8px;margin-top:8px;flex-wrap:wrap"><input type="date" id="mx-d"><select id="mx-s"><option value="*">All sites</option>' + sites.map((s) => '<option value="' + esc(s) + '">' + esc(monName(s)) + "</option>").join("") + '</select><input type="text" id="mx-n" placeholder="Reason" style="flex:1"><button class="btn sm" id="mx-add">Add</button></div>' +
+      '<p class="small muted" style="margin-top:12px">Notifications are in-app only. They are worked out each time someone opens or refreshes the app, from the actual upload status.</p></div></div><div class="mf"><button class="btn" data-close>Cancel</button><button class="btn primary" id="ms-ok">Save settings</button></div>', { wide: true });
+    const exc = (cfg.exceptions || []).slice();
+    $$("[data-xrm]", m.el).forEach((b) => b.addEventListener("click", () => { const [d, s] = b.dataset.xrm.split("|"); const i = exc.findIndex((x) => x.date === d && x.site === s); if (i >= 0) exc.splice(i, 1); b.closest("tr").remove(); }));
+    $("#mx-add", m.el).addEventListener("click", () => { const d = $("#mx-d", m.el).value; if (!d) return toast("Choose a date.", "err"); exc.push({ date: d, site: $("#mx-s", m.el).value, note: $("#mx-n", m.el).value.trim() }); toast("Added " + monDate(d) + ". Save settings to keep it."); });
+    $("#ms-ok", m.el).addEventListener("click", async () => {
+      const resp = {}; $$("[data-resp]", m.el).forEach((s) => { const [site, t] = s.dataset.resp.split("|"); const u = users.find((x) => x.id === s.value); if (u) (resp[site] = resp[site] || {})[t] = { id: u.id, name: u.full_name || u.email }; });
+      const n = Object.assign({}, cfg, { calStart: $("#ms-cal", m.el).value || cfg.calStart, remStart: $("#ms-rem", m.el).value || cfg.remStart, dueSite: $("#ms-ds", m.el).value || "12:00", dueLb: $("#ms-dl", m.el).value || "12:00", second: Math.max(1, +$("#ms-2", m.el).value || 1), every: Math.max(1, +$("#ms-e", m.el).value || 1), threshold: Math.max(1, +$("#ms-t", m.el).value || 3), responsible: resp, exceptions: exc });
+      m.close(); await monSaveCfg(n, "Monitoring settings saved: calendar from " + n.calStart + ", reminders from " + n.remStart + ", due " + n.dueSite + "/" + n.dueLb + " next day, reminders after " + n.second + " day(s) then every " + n.every + ", alert at " + n.threshold + ", " + exc.length + " exception(s).");
+    });
+  }
+
   /* ======================= BANK STATEMENT (System Administrator) ======================= */
   const BK = { exact: ["Matched exactly", "good"], shortConfirmed: ["Short — on exception report", "good"], shortInferred: ["Short — held items inferred", "warn"], manual: ["Matched by you", "good"], check: ["Matched — check (same amount twice)", "warn"], release: ["Release of held items", "good"], review: ["Needs review", "critical"], unmatched: ["Not matched", "critical"], awaiting: ["Awaiting LandBank report", "neutral"], notSubsidy: ["Not a subsidy credit", "neutral"], ignored: ["Ignored by you", "neutral"] };
   const BK_GROUPS = [["", "All"], ["matched", "Matched"], ["short", "Short (held by LandBank)"], ["review", "Needs review"], ["unmatched", "Not matched"], ["awaiting", "Awaiting report"], ["other", "Not subsidy / ignored"]];
