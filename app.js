@@ -1760,7 +1760,7 @@
   }
   function bankResult() {
     const days = bankDays();
-    const res = window.Bank.match(S.bank.lines, days, S.bank.exceptions, S.bank.decisions);
+    const res = window.Bank.match(S.bank.lines, days, [], S.bank.decisions);
     res.days = days; res.dayBy = new Map(days.map((d) => [d.key, d]));
     res.posted = new Set(S.receipts.filter((r) => r.bankLine && !r.void).map((r) => r.bankLine));
     // days already recorded by hand in Receivables count as posted, so posting never pays a day twice
@@ -1778,7 +1778,7 @@
     const bytes = new Uint8Array(await file.arrayBuffer());
     let wb;
     if (window.OfficeDecrypt.isEncrypted(bytes)) {
-      // LandBank locks each station's exception report with that station's code: try our station codes first, then ask.
+      // LandBank locks its files with the station code: try our station codes first, then ask.
       let plain = null;
       const codes = Array.from(new Set((S.sitesList || []).map((x) => x.code).concat((S.stations || []).map((x) => x.code)).filter(Boolean)));
       for (const c of codes) { try { plain = window.OfficeDecrypt.decrypt(bytes, c); break; } catch (e) { if (e.code !== "BAD_PASSWORD") throw e; } }
@@ -1803,16 +1803,6 @@
         const ds = p.lines.map((l) => l.date).sort();
         await audit("BANK_STATEMENT_UPLOAD", file.name + ": " + p.lines.length + " lines (" + ds[0] + " to " + ds[ds.length - 1] + ") for account " + (p.account || "?") + "; " + fresh.length + " new, " + (p.lines.length - fresh.length) + " already on file (skipped).");
         toast(fresh.length + " new statement line(s) added" + (p.lines.length - fresh.length ? "; " + (p.lines.length - fresh.length) + " were already uploaded and skipped." : "."), "ok");
-      } else {
-        let p = null; for (const aoa of sheets) { p = window.Bank.parseExceptions(aoa); if (p && p.items.length) break; }
-        if (!p || !p.items.length) return toast(file.name + ": no exception rows found. Expected columns Station Code, LBP Reference No., Computed Discount, Transaction Date.", "err");
-        const have = new Set(S.bank.exceptions.map((x) => x.id));
-        const fresh = p.items.filter((x) => !have.has(x.id)).map((x) => Object.assign({}, x, { file: file.name, uploadedAt: nowIso() }));
-        if (!(await bulkPut("exceptions", fresh.map((x) => [x.id, clean(Object.assign({}, x, stamp()))])))) return;
-        S.bank.exceptions = S.bank.exceptions.concat(fresh);
-        const sts = Array.from(new Set(p.items.map((x) => x.station))).join(", ");
-        await audit("EXCEPTION_REPORT_UPLOAD", file.name + ": " + p.items.length + " held transaction(s) for " + sts + "; " + fresh.length + " new, " + (p.items.length - fresh.length) + " already on file.");
-        toast(fresh.length + " held transaction(s) added from the exception report.", "ok");
       }
       render();
     } catch (e) { console.error(e); toast("Could not read " + file.name + ": " + e.message, "err"); }
@@ -1860,30 +1850,6 @@
     await audit("BANK_POSTED", "Posted " + todo.length + " bank statement credit(s), " + P(tot) + ", to Receivables as bank payments.");
     toast(todo.length + " credit(s) posted to Receivables.", "ok"); render();
   }
-  /** Every uploaded exception-report item, with what has happened to it so far. */
-  function exceptionRows(res) {
-    const where = new Map();
-    for (const r of res.credits) for (const h of r.held || []) if (h.exceptionId) {
-      if (r.status === "release") where.set(h.exceptionId, Object.assign(where.get(h.exceptionId) || {}, { released: r.line }));
-      else if (bkMatched(r)) where.set(h.exceptionId, Object.assign(where.get(h.exceptionId) || {}, { short: r.line }));
-    }
-    return S.bank.exceptions.filter((x) => !S.filter.station || x.station === S.filter.station).map((x) => {
-      const w = where.get(x.id) || {}, key = x.station + "|" + x.date, ds = res.dayStatus[key];
-      let st, cls;
-      if (w.released) { st = "Released — paid " + w.released.date + " (" + P(w.released.credit) + ")"; cls = "good"; }
-      else if (w.short) { st = "Held — credit of " + w.short.date + " was short by this"; cls = "warn"; }
-      else if (ds) { st = "Day paid " + ds.date + " without withholding it"; cls = "info"; }
-      else if (res.dayBy.has(key)) { st = "Waiting for the bank credit"; cls = "neutral"; }
-      else { st = "Waiting for the daily LandBank report"; cls = "neutral"; }
-      return { x, st, cls };
-    }).sort((a, b) => b.x.date.localeCompare(a.x.date) || a.x.station.localeCompare(b.x.station) || (a.x.time || "").localeCompare(b.x.time || ""));
-  }
-  function exceptionsCard(res) {
-    const rows = exceptionRows(res), tot = R.r2(rows.reduce((a, r) => a + r.x.discount, 0));
-    return '<div class="card gap16"><div class="hd"><h3>Exception reports</h3><span class="sub">Every transaction LandBank listed as held for validation · ' + N(rows.length) + " item(s), " + P(tot) + '</span></div><div class="bd flush"><div class="tbl-wrap" style="max-height:44vh"><table class="t"><thead><tr><th>Transaction date</th><th>Station</th><th>Invoice</th><th>Plate</th><th>LBP reference</th><th class="n">Held subsidy</th><th>Remarks</th><th>Status</th><th>File</th></tr></thead><tbody>' +
-      (rows.length ? rows.map(({ x, st, cls }) => '<tr><td style="white-space:nowrap">' + esc(x.date) + " " + esc((x.time || "").slice(0, 5)) + '</td><td class="small">' + esc(stName(x.station)) + "</td><td>" + esc(x.inv) + "</td><td>" + esc(x.plate) + '</td><td class="small">' + esc(x.ref) + '</td><td class="n">' + P(x.discount) + '</td><td class="small">' + esc(x.remarks) + '</td><td><span class="chip ' + cls + '">' + esc(st) + '</span></td><td class="small muted">' + esc(x.file || "") + "</td></tr>").join("") : '<tr><td colspan="9"><div class="empty small">No exception reports uploaded yet. Use Upload exception report above.</div></td></tr>') +
-      "</tbody></table></div></div></div>";
-  }
   function vBank(el) {
     if (!window.Bank) { el.innerHTML = '<div class="banner err">Bank matching module did not load.</div>'; return; }
     const res = bankResult(), F = S.bank.f || (S.bank.f = { g: "", q: "", page: 0 });
@@ -1900,10 +1866,9 @@
     for (const r of res.credits) if (bkMatched(r) && r.short > 0.004) { const d = res.dayBy.get(r.key); const rel = res.credits.find((x) => x.status === "release" && x.held.some((h) => r.held.some((k) => k.exceptionId && k.exceptionId === h.exceptionId))); (r.held.length ? r.held : [{ invoice: "(not itemized)", amount: r.short }]).forEach((h) => heldRows.push({ station: d.station, date: d.date, h, src: r.heldSource, credit: r.line, released: rel ? rel.line : null })); }
     const chipB = (s) => '<span class="chip ' + BK[s][1] + '">' + esc(BK[s][0]) + "</span>";
     el.innerHTML =
-      '<div class="card gap16"><div class="hd"><h3>Upload</h3><span class="sub">LandBank account statement and the Exception Batch Transaction Report (transactions held for validation). Re-uploading the same lines is safe: duplicates are skipped.</span></div><div class="bd row" style="gap:10px;flex-wrap:wrap">' +
+      '<div class="card gap16"><div class="hd"><h3>Upload</h3><span class="sub">LandBank account statement. Re-uploading the same lines is safe: duplicates are skipped.</span></div><div class="bd row" style="gap:10px;flex-wrap:wrap">' +
       '<label class="btn primary">' + ic("file") + 'Upload bank statement<input type="file" id="bk-st" accept=".xlsx,.xls,.csv" multiple class="hidden"></label>' +
-      '<label class="btn">' + ic("file") + 'Upload exception report<input type="file" id="bk-ex" accept=".xlsx,.xls,.csv" multiple class="hidden"></label>' +
-      '<span class="small muted">' + N(S.bank.lines.length) + " statement lines on file" + (lastStmt ? " (to " + lastStmt + ")" : "") + " · " + N(S.bank.exceptions.length) + " held transactions from exception reports · daily LandBank reports up to " + (res.lastDay || "—") + "</span></div></div>" +
+      '<span class="small muted">' + N(S.bank.lines.length) + " statement lines on file" + (lastStmt ? " (to " + lastStmt + ")" : "") + " · daily LandBank reports up to " + (res.lastDay || "—") + "</span></div></div>" +
       (S.bank.lines.length ? (
       '<div class="grid g4 gap16">' +
         '<div class="card kpi"><div class="lb">Matched</div><div class="v">' + N(cnt("matched") + cnt("short")) + '</div><div class="s">' + P(R.r2(amt("matched") + amt("short"))) + " · " + N(cnt("short")) + " short-paid</div></div>" +
@@ -1915,19 +1880,17 @@
       '<div class="bd flush"><div class="tbl-wrap" style="max-height:62vh"><table class="t"><thead><tr><th>Credit date</th><th class="n">Credit</th><th>Result</th><th>Station</th><th>Report day</th><th class="n">Report total</th><th class="n">Short</th><th>Held transactions / note</th><th></th></tr></thead><tbody>' +
       (list.length ? list.slice(F.page * PG, F.page * PG + PG).map((r) => {
         const k = r.key || r.suggest || "", d = k ? res.dayBy.get(k) : null, posted = res.isPosted(r), byHand = posted && !res.posted.has(r.line.id);
-        const note = r.status === "release" ? "Pays held: " + r.held.map((h) => (h.invoice || h.ref) + " " + P(h.amount)).join(", ") : r.held.length ? r.held.map((h) => (h.invoice || "(no invoice)") + " " + P(h.amount)).join(", ") + (r.heldSource === "exception" ? " · on exception report" : " · inferred") : r.status === "review" ? "Suggested: " + (d ? stName(d.station) + " " + d.date : "") + (r.alternatives ? " (" + r.alternatives + " other possible)" : "") : r.status === "awaiting" ? "Pays a day after the latest uploaded LandBank report" : r.status === "unmatched" ? "No daily LandBank report fits — is a report missing?" : r.status === "notSubsidy" || r.status === "ignored" ? esc(r.line.desc) : (S.bank.decisions[r.line.id] || {}).note || "";
+        const note = r.status === "release" ? "Pays held: " + r.held.map((h) => (h.invoice || h.ref) + " " + P(h.amount)).join(", ") : r.held.length ? r.held.map((h) => (h.invoice || "(no invoice)") + " " + P(h.amount)).join(", ") + " · inferred from amounts" : r.status === "review" ? "Suggested: " + (d ? stName(d.station) + " " + d.date : "") + (r.alternatives ? " (" + r.alternatives + " other possible)" : "") : r.status === "awaiting" ? "Pays a day after the latest uploaded LandBank report" : r.status === "unmatched" ? "No daily LandBank report fits — is a report missing?" : r.status === "notSubsidy" || r.status === "ignored" ? esc(r.line.desc) : (S.bank.decisions[r.line.id] || {}).note || "";
         return '<tr><td class="small" style="white-space:nowrap">' + esc(r.line.date) + " " + esc(r.line.time.slice(0, 5)) + '</td><td class="n">' + P(r.line.credit) + "</td><td>" + chipB(r.status) + (posted ? ' <span class="tag" title="' + (byHand ? "This report day was already recorded by hand in Receivables" : "Recorded in Receivables") + '">' + (byHand ? "recorded by hand" : "posted") + "</span>" : "") + '</td><td class="small">' + (d ? esc(stName(d.station)) : r.station ? esc(stName(r.station)) : "") + '</td><td style="white-space:nowrap">' + (d ? esc(d.date) : "") + '</td><td class="n">' + (d ? P(d.amount) : "") + '</td><td class="n">' + (r.short > 0.004 ? P(r.short) : "") + '</td><td class="small">' + esc(note) + '</td><td class="row" style="flex-wrap:nowrap">' +
           (posted ? "" : (r.status === "review" || r.status === "check" ? '<button class="btn sm primary" data-bka="' + r.line.id + '">Accept</button>' : "") + '<button class="btn sm" data-bkc="' + r.line.id + '">' + (r.key ? "Change" : "Match…") + "</button>" + (S.bank.decisions[r.line.id] ? '<button class="btn sm ghost" data-bkr="' + r.line.id + '" title="Back to automatic matching">Reset</button>' : "")) + "</td></tr>";
       }).join("") : '<tr><td colspan="9"><div class="empty small">No credits in this view.</div></td></tr>') + "</tbody></table></div>" +
       (pages > 1 ? '<div class="row" style="padding:8px 12px;gap:8px"><button class="btn sm" id="bk-prev"' + (F.page ? "" : " disabled") + ">Previous</button><span class=\"small muted\">Page " + (F.page + 1) + " of " + pages + " · " + N(list.length) + ' credits</span><button class="btn sm" id="bk-next"' + (F.page < pages - 1 ? "" : " disabled") + ">Next</button></div>" : "") + "</div></div>" +
-      exceptionsCard(res) +
       '<div class="grid g2 gap16"><div class="card"><div class="hd"><h3>Held by LandBank</h3><span class="sub">Shortfalls traced to transactions</span></div><div class="bd flush"><div class="tbl-wrap" style="max-height:40vh"><table class="t"><thead><tr><th>Report day</th><th>Station</th><th>Invoice</th><th class="n">Subsidy</th><th>Source</th><th>Status</th></tr></thead><tbody>' +
-        (heldRows.length ? heldRows.slice().reverse().map((x) => "<tr><td>" + esc(x.date) + '</td><td class="small">' + esc(stName(x.station)) + "</td><td>" + esc(x.h.invoice || "") + '</td><td class="n">' + P(x.h.amount) + '</td><td class="small">' + (x.src === "exception" ? "Exception report" : x.src === "inferred" ? "Inferred" : "Your note") + '</td><td class="small">' + (x.released ? "Released " + esc(x.released.date) : "Outstanding") + "</td></tr>").join("") : '<tr><td colspan="6"><div class="empty small">No short payments.</div></td></tr>') + "</tbody></table></div></div></div>" +
+        (heldRows.length ? heldRows.slice().reverse().map((x) => "<tr><td>" + esc(x.date) + '</td><td class="small">' + esc(stName(x.station)) + "</td><td>" + esc(x.h.invoice || "") + '</td><td class="n">' + P(x.h.amount) + '</td><td class="small">' + (x.src === "inferred" ? "Inferred from amounts" : "Your note") + '</td><td class="small">' + (x.released ? "Released " + esc(x.released.date) : "Outstanding") + "</td></tr>").join("") : '<tr><td colspan="6"><div class="empty small">No short payments.</div></td></tr>') + "</tbody></table></div></div></div>" +
       '<div class="card"><div class="hd"><h3>Daily reports not yet paid</h3><span class="sub">At least 10 days before the latest statement line</span></div><div class="bd flush"><div class="tbl-wrap" style="max-height:40vh"><table class="t"><thead><tr><th>Report day</th><th>Station</th><th class="n">Report total</th></tr></thead><tbody>' +
         (unpaidDays.length ? unpaidDays.map((d) => "<tr><td>" + esc(d.date) + '</td><td class="small">' + esc(stName(d.station)) + '</td><td class="n">' + P(d.amount) + "</td></tr>").join("") : '<tr><td colspan="3"><div class="empty small">Every daily report in that period has a matching credit.</div></td></tr>') + "</tbody></table></div></div></div></div>"
-      ) : '<div class="card gap16"><div class="bd"><div class="empty">Upload a LandBank account statement to match its credits to the daily LandBank reports.</div></div></div>' + exceptionsCard(res));
+      ) : '<div class="card gap16"><div class="bd"><div class="empty">Upload a LandBank account statement to match its credits to the daily LandBank reports.</div></div></div>');
     $("#bk-st", el).addEventListener("change", async (e) => { for (const f of Array.from(e.target.files)) await uploadBankFile(f, "statement"); });
-    $("#bk-ex", el).addEventListener("change", async (e) => { for (const f of Array.from(e.target.files)) await uploadBankFile(f, "exceptions"); });
     if (!S.bank.lines.length) return;
     let t; $("#bk-q", el).addEventListener("input", (e) => { clearTimeout(t); t = setTimeout(() => { F.q = e.target.value; F.page = 0; render(); const i = $("#bk-q"); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }, 250); });
     $$("[data-bg]", el).forEach((b) => b.addEventListener("click", () => { F.g = b.dataset.bg; F.page = 0; render(); }));
@@ -1945,8 +1908,6 @@
       XLSX.utils.book_append_sheet(wb, ws1, "Bank credits");
       const ws2 = XLSX.utils.aoa_to_sheet([["Report day", "Station", "Invoice", "LBP reference", "Subsidy", "Source", "Credit date", "Credit", "Status"]].concat(heldRows.map((x) => [x.date, stName(x.station), x.h.invoice || "", x.h.ref || "", x.h.amount, x.src, x.credit.date, x.credit.credit, x.released ? "Released " + x.released.date : "Outstanding"])));
       XLSX.utils.book_append_sheet(wb, ws2, "Held by LandBank");
-      const wsE = XLSX.utils.aoa_to_sheet([["Transaction date", "Time", "Station", "Station code", "Invoice", "Plate", "LBP reference", "Held subsidy", "Remarks", "Status", "File"]].concat(exceptionRows(res).map(({ x, st }) => [x.date, x.time || "", stName(x.station), x.station, x.inv, x.plate, x.ref, x.discount, x.remarks, st, x.file || ""])));
-      XLSX.utils.book_append_sheet(wb, wsE, "Exception reports");
       const ws3 = XLSX.utils.aoa_to_sheet([["Report day", "Station", "Station code", "Report total", "Payment"]].concat(res.days.map((d) => { const s = res.dayStatus[d.key]; return [d.date, stName(d.station), d.station, d.amount, s ? BK[s.status][0] + " " + s.date + (s.short ? " (short " + s.short + ")" : "") : "No credit found"]; })));
       XLSX.utils.book_append_sheet(wb, ws3, "Daily reports");
       await saveFile("Bank_Statement_Match_" + new Date().toISOString().slice(0, 10) + ".xlsx", new Blob([XLSX.write(wb, { type: "array", bookType: "xlsx" })]));
