@@ -1777,7 +1777,14 @@
   async function readSheetRows(file) {
     const bytes = new Uint8Array(await file.arrayBuffer());
     let wb;
-    if (window.OfficeDecrypt.isEncrypted(bytes)) { const plain = await decryptFile(bytes, file.name); if (!plain) return null; wb = XLSX.read(plain, { type: "array", cellDates: false }); }
+    if (window.OfficeDecrypt.isEncrypted(bytes)) {
+      // LandBank locks each station's exception report with that station's code: try our station codes first, then ask.
+      let plain = null;
+      const codes = Array.from(new Set((S.sitesList || []).map((x) => x.code).concat((S.stations || []).map((x) => x.code)).filter(Boolean)));
+      for (const c of codes) { try { plain = window.OfficeDecrypt.decrypt(bytes, c); break; } catch (e) { if (e.code !== "BAD_PASSWORD") throw e; } }
+      if (!plain) plain = await decryptFile(bytes, file.name);
+      if (!plain) return null; wb = XLSX.read(plain, { type: "array", cellDates: false });
+    }
     else if (/\.csv$/i.test(file.name)) wb = XLSX.read(new TextDecoder("utf-8").decode(bytes), { type: "string", raw: true });
     else wb = XLSX.read(bytes, { type: "array" });
     return wb.SheetNames.map((n) => XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1, raw: true, defval: null }));
