@@ -515,6 +515,7 @@
       '<div class="card gap16"><div class="hd"><h3>Uploaded reports</h3><span class="sub">' + S.files.length + ' files · originals are kept unchanged</span><span class="grow"></span><button class="btn sm" id="run-btn"' + (S.files.length ? "" : " disabled") + ">Run reconciliation</button></div><div class=\"bd flush\" id=\"files-tbl\">" + filesTable() + '</div><div id="run-progress" class="bd hidden"></div></div>' +
       '<div class="card"><div class="hd"><h3>Sample data</h3><span class="sub">fictional DEMO STATION · 2 business days · every discrepancy type</span></div><div class="bd row"><button class="btn" id="demo-btn">Load sample data (demo mode)</button><button class="btn" id="sample-dl">' + ic("dl") + 'Download sample files (.zip)</button><span class="small muted">Demo mode runs in memory and does not touch your saved data.</span></div></div>';
     $$("[data-fixmap]", el).forEach((b) => b.addEventListener("click", () => { S.mapSel = b.dataset.fixmap; go("mapping"); }));
+    const zh = $("#zero-hide", el); if (zh) zh.addEventListener("click", () => { const h = zeroHidden(); for (const f of S.files) if (f.side === "site" && f._norm && f._norm.count === 0) h.add(f.id); lsSet(zeroKey(), Array.from(h)); toast("Warning hidden for these files."); render(); });
     $$(".drop", el).forEach((d) => {
       const inp = $("input", d);
       d.addEventListener("click", () => { if (canChange()) inp.click(); });
@@ -530,10 +531,12 @@
     bindStaged(el); bindFilesTable(el);
   }
   const fkey = (s) => String(s == null ? "" : s).toLowerCase().replace(/[^a-z0-9]/g, "");
+  const zeroKey = () => "doeRecon.zeroHidden." + ((S.me && S.me.id) || "local");
+  const zeroHidden = () => new Set(lsGet(zeroKey(), []));
   function zeroBanner() {
-    const zero = S.files.filter((f) => f.side === "site" && f._norm && f._norm.count === 0);
+    const hidden = zeroHidden(), zero = S.files.filter((f) => f.side === "site" && f._norm && f._norm.count === 0 && !hidden.has(f.id));
     if (!zero.length) return "";
-    return '<div class="banner err fx"><span><b>' + zero.length + " Site Report file(s) have 0 DOE subsidy rows:</b> " + esc(zero.map((f) => f.name).join(", ")) + ". None of their rows match the DOE filter (MOP Name: " + esc((S.settings.siteFilters.mop || []).join(", ") || "any") + "; Reference Code: " + esc((S.settings.siteFilters.refCode || []).join(", ") || "any") + "). No need to re-upload — fix the filter and the files update automatically.</span><span class=\"spacer\"></span><button class=\"btn sm\" data-fixmap=\"" + esc(mapKey(zero[0])) + "\">Fix filter</button></div>";
+    return '<div class="banner err fx"><span><b>' + zero.length + " Site Report file(s) have 0 DOE subsidy rows:</b> " + esc(zero.map((f) => f.name).join(", ")) + ". None of their rows match the DOE filter (MOP Name: " + esc((S.settings.siteFilters.mop || []).join(", ") || "any") + "; Reference Code: " + esc((S.settings.siteFilters.refCode || []).join(", ") || "any") + "). No need to re-upload — fix the filter and the files update automatically.</span><span class=\"spacer\"></span><button class=\"btn sm\" data-fixmap=\"" + esc(mapKey(zero[0])) + "\">Fix filter</button><button class=\"btn sm ghost\" id=\"zero-hide\" title=\"Hide this warning for these files. It comes back if another file has 0 DOE rows.\">Hide</button></div>";
   }
   function filesTable() {
     if (!S.files.length) return '<div class="empty small">No reports uploaded yet.</div>';
