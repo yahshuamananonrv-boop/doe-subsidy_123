@@ -1857,8 +1857,13 @@
     const cnt = (g) => cs.filter((r) => bkGroup(r.status) === g).length, amt = (g) => R.r2(cs.filter((r) => bkGroup(r.status) === g).reduce((a, r) => a + r.line.credit, 0));
     const breaks = window.Bank.balanceBreaks(S.bank.lines);
     const unposted = res.credits.filter((r) => (bkMatched(r) || r.status === "release") && !res.isPosted(r)).length;
-    const q = (F.q || "").toLowerCase().replace(/,/g, "");
-    const list = cs.filter((r) => (!F.g || bkGroup(r.status) === F.g) && (!q || [r.line.date, r.line.time, r.line.credit, r.key || "", r.suggest || "", r.held.map((h) => h.invoice + " " + h.ref).join(" "), r.line.desc].join(" ").toLowerCase().includes(q))).slice().reverse();
+    // separate filters: date range (credit date or report day), invoice, amount
+    const fInv = (F.inv || "").trim().toLowerCase(), fAmt = (F.amt || "").replace(/[₱,\s]/g, "");
+    const amtOk = (r) => { if (!fAmt) return true; const k = r.key || r.suggest, d = k ? res.dayBy.get(k) : null; return [r.line.credit, d && d.amount, r.short > 0.004 ? r.short : null].concat(r.held.map((h) => h.amount)).some((v) => v != null && (+v).toFixed(2).includes(fAmt)); };
+    const dateOk = (r) => { if (!F.from && !F.to) return true; const k = r.key || r.suggest; const dt = F.dk === "report" ? (k ? k.split("|")[1] : "") : r.line.date; return !!dt && (!F.from || dt >= F.from) && (!F.to || dt <= F.to); };
+    const invOk = (r) => !fInv || r.held.some((h) => String(h.invoice || "").toLowerCase().includes(fInv) || String(h.ref || "").toLowerCase().includes(fInv));
+    const list = cs.filter((r) => (!F.g || bkGroup(r.status) === F.g) && dateOk(r) && invOk(r) && amtOk(r)).slice().reverse();
+    const anyF = !!(F.from || F.to || fInv || fAmt);
     const PG = 100, pages = Math.max(1, Math.ceil(list.length / PG)); F.page = Math.min(F.page, pages - 1);
     const lastStmt = S.bank.lines.reduce((m, l) => (l.date > m ? l.date : m), "");
     const unpaidDays = res.days.filter((d) => !res.dayStatus[d.key] && (!S.filter.station || d.station === S.filter.station) && lastStmt && d.date <= lastStmtMinus(lastStmt, 10));
@@ -1875,7 +1880,9 @@
         '<div class="card kpi"><div class="lb">Needs review</div><div class="v">' + N(cnt("review") + cnt("unmatched")) + '</div><div class="s">' + P(R.r2(amt("review") + amt("unmatched"))) + "</div></div>" +
         '<div class="card kpi"><div class="lb">Awaiting LandBank report</div><div class="v">' + N(cnt("awaiting")) + '</div><div class="s">' + P(amt("awaiting")) + " · after " + (res.lastDay || "—") + "</div></div>" +
         '<div class="card kpi"><div class="lb">Statement balance check</div><div class="v">' + (breaks.length ? breaks.length + " gap(s)" : "OK") + '</div><div class="s">' + (breaks.length ? "Lines may be missing — upload the full statement" : "Every line follows from the one before") + "</div></div></div>" +
-      '<div class="card gap16"><div class="hd" style="flex-wrap:wrap;gap:8px"><input type="search" id="bk-q" placeholder="Search amount, date, invoice…" value="' + esc(F.q) + '" style="width:220px"><div class="tabs" style="margin:0">' + BK_GROUPS.map(([g, t]) => '<button data-bg="' + g + '" class="' + (F.g === g ? "on" : "") + '">' + esc(t) + (g ? " (" + cnt(g) + ")" : "") + "</button>").join("") + '</div><span class="grow"></span>' +
+      '<div class="card gap16"><div class="hd" style="flex-wrap:wrap;gap:8px"><div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;width:100%"><label class="small muted">Date <select id="bk-dk"><option value="credit"' + (F.dk !== "report" ? " selected" : "") + '>Credit date</option><option value="report"' + (F.dk === "report" ? " selected" : "") + '>Report day</option></select> <input type="date" id="bk-from" value="' + esc(F.from || "") + '"> – <input type="date" id="bk-to" value="' + esc(F.to || "") + '"></label>' +
+        '<input type="search" id="bk-inv" placeholder="Invoice no." value="' + esc(F.inv || "") + '" style="width:150px"><input type="search" id="bk-amt" placeholder="Amount (₱)" inputmode="decimal" value="' + esc(F.amt || "") + '" style="width:140px">' +
+        (anyF ? '<button class="btn sm ghost" id="bk-clr">Clear</button><span class="small muted">' + N(list.length) + " credit(s) found</span>" : "") + '</div><div class="tabs" style="margin:0">' + BK_GROUPS.map(([g, t]) => '<button data-bg="' + g + '" class="' + (F.g === g ? "on" : "") + '">' + esc(t) + (g ? " (" + cnt(g) + ")" : "") + "</button>").join("") + '</div><span class="grow"></span>' +
         (unposted ? '<button class="btn primary" id="bk-post">Post ' + unposted + " to Receivables</button>" : '<span class="small muted">All matches posted</span>') + '<button class="btn" id="bk-xl">' + ic("dl") + "Export</button></div>" +
       '<div class="bd flush"><div class="tbl-wrap" style="max-height:62vh"><table class="t"><thead><tr><th>Credit date</th><th class="n">Credit</th><th>Result</th><th>Station</th><th>Report day</th><th class="n">Report total</th><th class="n">Short</th><th>Held transactions / note</th><th></th></tr></thead><tbody>' +
       (list.length ? list.slice(F.page * PG, F.page * PG + PG).map((r) => {
@@ -1892,7 +1899,9 @@
       ) : '<div class="card gap16"><div class="bd"><div class="empty">Upload a LandBank account statement to match its credits to the daily LandBank reports.</div></div></div>');
     $("#bk-st", el).addEventListener("change", async (e) => { for (const f of Array.from(e.target.files)) await uploadBankFile(f, "statement"); });
     if (!S.bank.lines.length) return;
-    let t; $("#bk-q", el).addEventListener("input", (e) => { clearTimeout(t); t = setTimeout(() => { F.q = e.target.value; F.page = 0; render(); const i = $("#bk-q"); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }, 250); });
+    let t; [["#bk-inv", "inv"], ["#bk-amt", "amt"]].forEach(([id, k]) => $(id, el).addEventListener("input", (e) => { clearTimeout(t); t = setTimeout(() => { F[k] = e.target.value; F.page = 0; render(); const i = $(id); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }, 300); }));
+    [["#bk-from", "from"], ["#bk-to", "to"], ["#bk-dk", "dk"]].forEach(([id, k]) => $(id, el).addEventListener("change", (e) => { F[k] = e.target.value; F.page = 0; render(); }));
+    const clr = $("#bk-clr", el); if (clr) clr.addEventListener("click", () => { Object.assign(F, { from: "", to: "", inv: "", amt: "", page: 0 }); render(); });
     $$("[data-bg]", el).forEach((b) => b.addEventListener("click", () => { F.g = b.dataset.bg; F.page = 0; render(); }));
     const byId = (id) => res.credits.find((r) => r.line.id === id);
     $$("[data-bka]", el).forEach((b) => b.addEventListener("click", () => { const r = byId(b.dataset.bka); if (r.status === "check") setBankDecision(r.line, { action: "assign", key: r.key, note: "Confirmed by administrator" }); else bankChoose(r, res); }));
