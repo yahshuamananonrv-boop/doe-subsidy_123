@@ -1985,7 +1985,7 @@
   function monSettings() {
     const cfg = monCfg(), sites = monSites(), users = (S.monUsers || []).filter((u) => u.active && u.role !== "hr_admin");
     const opt = (site, t) => { const cur = monResp(site, t, cfg); return '<select data-resp="' + site + "|" + t + '">' + users.map((u) => '<option value="' + esc(u.id) + '"' + (u.id === cur.id ? " selected" : "") + ">" + esc((u.full_name || u.email) + (u.site ? " · " + u.site : "")) + "</option>").join("") + (users.some((u) => u.id === cur.id) ? "" : '<option value="" selected>' + esc(cur.name) + "</option>") + "</select>"; };
-    const m = modal('<div class="mh"><h3>Monitoring settings</h3></div><div class="mb"><div class="form">' +
+    const m = modal('<div class="mh"><h3>Monitoring settings</h3></div><div class="mb"><style>.msform label{display:block;font-size:12.5px;color:var(--text-2);font-weight:500;margin-bottom:4px}.msform .grid input{width:100%;box-sizing:border-box}.msform td select{width:100%}</style><div class="msform">' +
       '<div class="grid g2" style="gap:10px"><div><label>Calendar &amp; monitoring start</label><input type="date" id="ms-cal" value="' + cfg.calStart + '"></div><div><label>Reminders start (go-live)</label><input type="date" id="ms-rem" value="' + cfg.remStart + '"></div>' +
       '<div><label>Site Report due (next day, time)</label><input type="time" id="ms-ds" value="' + cfg.dueSite + '"></div><div><label>LandBank Report due (next day, time)</label><input type="time" id="ms-dl" value="' + cfg.dueLb + '"></div>' +
       '<div><label>2nd reminder after (days)</label><input type="number" min="1" id="ms-2" value="' + cfg.second + '"></div><div><label>Then every (days)</label><input type="number" min="1" id="ms-e" value="' + cfg.every + '"></div>' +
