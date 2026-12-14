@@ -185,7 +185,7 @@
 
   async function loadAll() {
     const st = S.store;
-    const cols = ["files", "chunks", "mappings", "stations", "settings", "matches", "unmatches", "notes", "resolved", "audit", "receipts", "approvals", "finals"].concat(!S.profile || S.isAdmin ? ["banklines", "exceptions", "bankdec"] : []);
+    const cols = ["files", "chunks", "mappings", "stations", "settings", "matches", "unmatches", "notes", "resolved", "audit", "receipts", "approvals", "finals"].concat(!S.profile || S.isAdmin ? ["banklines", "exceptions", "bankdec"] : S.profile.role === "hr_admin" ? ["exceptions"] : []);
     const res = await Promise.all(cols.map((c) => st.all(c).catch((e) => { console.warn(c, e); return []; })));
     const D = {}; cols.forEach((c, i) => (D[c] = res[i]));
     const chunksBy = {};
@@ -370,11 +370,12 @@
   /* ======================= shell ======================= */
   const VIEWS = [
     ["dashboard", "Dashboard", "dashboard"], ["monitor", "Report Monitoring", "monitor"], ["upload", "Upload Reports", "upload"], ["mapping", "Data Mapping", "mapping"],
-    ["recon", "Reconciliation", "recon"], ["disc", "Discrepancy Monitoring", "disc"], ["recv", "Receivables Monitoring", "recv"],
+    ["recon", "Reconciliation", "recon"], ["disc", "Discrepancy Monitoring", "disc"], ["recv", "Receivables Monitoring", "recv"], ["exc", "Exception Monitoring", "file"],
     ["reports", "Reports", "reports"], ["bank", "Bank Statement", "recv"], ["settings", "Settings", "settings"], ["users", "User Management", "users"]
   ];
   function canView(k) {
     if (k === "monitor") return true;
+    if (k === "exc") return canExc();
     if (!S.profile) return k !== "users";
     if (S.isAdmin) return true;
     return k !== "users" && k !== "bank" && (S.profile.tabs || []).includes(k);
@@ -409,7 +410,7 @@
     shell();
     keepToasts.forEach((t) => $("#toasts").appendChild(t));
     if (!canView(S.view)) { const nv = navViews(); S.view = nv.length ? nv[0][0] : "dashboard"; try { history.replaceState(null, "", "#" + S.view); } catch (e) { /* ignore */ } }
-    const V = { dashboard: vDashboard, upload: vUpload, mapping: vMapping, recon: vRecon, disc: vDisc, recv: vRecv, reports: vReports, settings: vSettings, users: vUsers, bank: vBank, monitor: vMonitor }[S.view] || vDashboard;
+    const V = { dashboard: vDashboard, upload: vUpload, mapping: vMapping, recon: vRecon, disc: vDisc, recv: vRecv, reports: vReports, settings: vSettings, users: vUsers, bank: vBank, monitor: vMonitor, exc: vExc }[S.view] || vDashboard;
     const title = (VIEWS.find((x) => x[0] === S.view) || VIEWS[0])[1];
     $("#vt").textContent = title;
     const el = $("#view");
@@ -458,7 +459,7 @@
     const kpi = (lb, v, s, cls) => '<div class="card kpi ' + (cls || "") + '"><div class="lb">' + lb + '</div><div class="v">' + v + '</div><div class="s">' + (s || "&nbsp;") + "</div></div>";
     const rateTxt = "₱" + N(R.rateFor(S.settings, null), 2);
     const offs = S.result ? Object.entries(S.result.offsets).filter(([st]) => !S.filter.station || st === S.filter.station) : [];
-    el.innerHTML =
+    el.innerHTML = excDashCard() +
       '<div class="grid g5 gap16">' +
       kpi('<span class="swatch" style="background:var(--series-site)"></span>Site Report transactions', N(sm.siteCount), "DOE voucher sales (" + P(sm.siteSubsidy) + ")", "hl") +
       kpi('<span class="swatch" style="background:var(--series-lb)"></span>LandBank transactions', N(sm.lbCount), "Reported by LandBank (" + P(sm.lbSubsidy) + ")", "hl") +
@@ -2008,6 +2009,445 @@
     });
   }
 
+  /* ======================= LANDBANK EXCEPTION MONITORING (System Administrator, HR Administrator) =======================
+     One record per held transaction (LBP reference, else station + invoice + date). Processing status (from the reports
+     and later LandBank reports) and payment status (from bank evidence only) are kept separate. Manual decisions win. */
+  const excOverdue = () => Math.max(1, +((S.settings && S.settings.excOverdueDays) || 30));
+  const canExc = () => !S.profile || S.isAdmin || S.profile.role === "hr_admin";
+  const excAll = () => S.bank.exceptions || [];
+  const excItems = () => excAll().filter((x) => !x.kind || x.kind === "item");
+  const excFiles = () => excAll().filter((x) => x.kind === "file").sort((a, b) => (b.uploadedAt || "").localeCompare(a.uploadedAt || ""));
+  const excFollows = () => excAll().filter((x) => x.kind === "followup").sort((a, b) => (b.date || "").localeCompare(a.date || "") || (b.ts || "").localeCompare(a.ts || ""));
+  const todayIso = () => { const d = new Date(); return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0"); };
+  const dayDiff = (a, b) => Math.round((Date.UTC(+b.slice(0, 4), +b.slice(5, 7) - 1, +b.slice(8, 10)) - Date.UTC(+a.slice(0, 4), +a.slice(5, 7) - 1, +a.slice(8, 10))) / 86400000);
+  const cts = (v) => Math.round((+v || 0) * 100);
+  const EXC_BANDS = [[0, 30, "0–30 days"], [31, 60, "31–60 days"], [61, 90, "61–90 days"], [91, 120, "91–120 days"], [121, 1e9, "Over 120 days"]];
+  const excBand = (d) => (EXC_BANDS.find((b) => d >= b[0] && d <= b[1]) || EXC_BANDS[4])[2];
+  const FU_STATUS = ["Not yet followed up", "Follow-up sent", "Awaiting LandBank response", "Resolved", "Escalated"];
+  const PROC = ["For Validation", "Validated", "Disapproved", "Returned / Rejected", "For Review"];
+  const PAY = ["Unpaid", "Partially Paid", "Fully Paid", "For Verification"];
+  const PROC_CLS = { "For Validation": "serious", Validated: "good", Disapproved: "neutral", "Returned / Rejected": "neutral", "For Review": "info" };
+  const PAY_CLS = { Unpaid: "warn", "Partially Paid": "warn", "Fully Paid": "good", "For Verification": "neutral", "Not collectible": "neutral" };
+  const xchip = (t, cls) => '<span class="chip ' + (cls || "neutral") + '">' + esc(t) + "</span>";
+  function procFromRemarks(s) {
+    const t = String(s || "").toLowerCase().trim();
+    if (!t || /for\s*validation|pending|on\s*hold/.test(t)) return "For Validation";
+    if (/disapprov|denied/.test(t)) return "Disapproved";
+    if (/reject|return/.test(t)) return "Returned / Rejected";
+    if (/validated|approved/.test(t)) return "Validated";
+    return "For Validation";
+  }
+  /** Every LandBank transaction on file, indexed by LBP reference and by station + invoice. */
+  function excIndex() {
+    if (S._excIdx && S._excIdx.res === S.result) return S._excIdx;
+    const byInv = new Map(), byRef = new Map();
+    for (const it of (S.result ? S.result.items : [])) {
+      if (!it.lb || it.status === ST.DUP) continue;
+      const l = it.lb;
+      const rec = { key: l.station + "|" + l.date, station: l.station, date: l.date, invoice: l.invoice || "", ref: l.lbRef || "", amount: R.r2(l.subsidy), time: l.time || "", plate: l.plate || "", file: l.fileName || "", row: l.rowNo, siteMatched: !!it.site, siteInvoice: it.site ? it.site.invoice || "" : "" };
+      if (l.invoice) { const k = l.station + "|" + window.Bank.invKey(l.invoice); if (!byInv.has(k)) byInv.set(k, []); byInv.get(k).push(rec); }
+      if (l.lbRef) { if (!byRef.has(l.lbRef)) byRef.set(l.lbRef, []); byRef.get(l.lbRef).push(rec); }
+    }
+    S._excIdx = { res: S.result, byInv, byRef };
+    return S._excIdx;
+  }
+  /** Match each exception item to the LandBank reports (all of them, not only its own date). */
+  function excMatch() {
+    const idx = excIndex(), items = excItems();
+    const dupCount = new Map(); for (const x of items) { const k = x.station + "|" + window.Bank.invKey(x.inv) + "|" + x.date; dupCount.set(k, (dupCount.get(k) || 0) + 1); }
+    return items.map((x) => {
+      const flags = [];
+      let cands = x.ref ? (idx.byRef.get(x.ref) || []) : [], how = cands.length ? "LBP reference" : "";
+      if (!cands.length && x.inv) { cands = idx.byInv.get(x.station + "|" + window.Bank.invKey(x.inv)) || []; how = cands.length ? "invoice + station" : ""; }
+      cands = cands.slice().sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
+      let lb = null, later = [];
+      if (cands.length) {
+        // its own report is the first one it appears in on or after its transaction day (LandBank days run past midnight)
+        const own = cands.filter((c) => c.date >= addDaysIso(x.date, -1));
+        const first = own[0] || cands[0];
+        const sameDay = cands.filter((c) => c.date === first.date);
+        if (sameDay.length > 1) flags.push("Appears " + sameDay.length + " times in the LandBank report of " + first.date + " — possible duplicate");
+        lb = first; later = cands.filter((c) => c.date > first.date);
+        if (cts(lb.amount) !== cts(x.discount)) flags.push("Amounts disagree: exception report " + P(x.discount) + ", LandBank report " + P(lb.amount));
+      } else if (x.inv && /[a-z]/i.test(x.inv) && !/^\d+[-/]?\d*$/.test(x.inv)) flags.push("Invoice “" + x.inv + "” doesn't look like an invoice number (a plate number?)");
+      if ((dupCount.get(x.station + "|" + window.Bank.invKey(x.inv) + "|" + x.date) || 0) > 1) flags.push("Same station, invoice and date listed under another LBP reference — possible duplicate");
+      return { x, lb, later, how, flags, dayKey: lb ? lb.key : x.station + "|" + x.date };
+    });
+  }
+  function addDaysIso(d, n) { const t = new Date(Date.UTC(+d.slice(0, 4), +d.slice(5, 7) - 1, +d.slice(8, 10)) + n * 86400000); return t.toISOString().slice(0, 10); }
+  /** Exception items for the bank matching engine: dated by the LandBank report day they belong to. */
+  function excForBank() {
+    return excMatch().map((m) => Object.assign({}, m.x, { date: m.lb ? m.lb.date : m.x.date }));
+  }
+  /** Full status of every exception item. Payment needs bank evidence (System Administrator); others see the last saved result. */
+  function excRows() {
+    const ms = excMatch(), today = todayIso(), od = excOverdue();
+    const follows = excFollows();
+    let res = null;
+    const bankOk = S.isAdmin && S.bank.lines.length;
+    if (bankOk) { try { res = bankResult(); } catch (e) { console.warn(e); } }
+    const relBy = new Map(), shortBy = new Map();
+    if (res) for (const r of res.credits) for (const h of r.held || []) if (h.exceptionId) {
+      if (r.status === "release") relBy.set(h.exceptionId, r);
+      else if (bkMatched(r)) shortBy.set(h.exceptionId, r);
+    }
+    const lastStmt = S.bank.lines.reduce((m, l) => (l.date > m ? l.date : m), "");
+    return ms.map((m) => {
+      const x = m.x, man = x.manual || {};
+      // processing status
+      const remarks = x.remarks || "";
+      let proc = procFromRemarks(remarks), procWhy = remarks ? "Exception report remark “" + remarks + "”" : "Listed on the exception report (no remark)";
+      if (proc === "For Validation" && m.later.length) { proc = "Validated"; procWhy = "Appears again in a later LandBank report (" + m.later[0].date + ")"; }
+      if (m.flags.length && proc !== "Disapproved" && proc !== "Returned / Rejected") { proc = "For Review"; procWhy = m.flags.join("; "); }
+      if (man.proc) { proc = man.proc; procWhy = "Set by " + (man.procBy || "administrator") + ": " + (man.procReason || ""); }
+      const collectible = proc !== "Disapproved" && proc !== "Returned / Rejected";
+      // payment status
+      let pay = "For Verification", paid = 0, paidDate = "", payRef = "", payWhy = "";
+      if (man.pay) {
+        pay = man.pay; paid = man.pay === "Fully Paid" ? x.discount : R.r2(Math.min(+man.paidAmount || 0, x.discount)); paidDate = man.paidDate || ""; payRef = man.paidRef || ""; payWhy = "Recorded by " + (man.payBy || "administrator") + ": " + (man.payReason || "");
+      } else if (res) {
+        const rel = relBy.get(x.id), sh = shortBy.get(x.id);
+        const dsOwn = m.lb ? res.dayStatus[m.lb.key] : null;
+        const dsLater = m.later.map((c) => res.dayStatus[c.key]).find((d) => d && Math.abs(d.short) < 0.005);
+        if (rel) { pay = "Fully Paid"; paid = x.discount; paidDate = rel.line.date; payRef = "Credit " + rel.line.date + " " + (rel.line.time || "").slice(0, 8) + " · " + P(rel.line.credit); payWhy = "A later bank credit equals exactly the held items it pays, including this one"; }
+        else if (dsLater) { pay = "Fully Paid"; paid = x.discount; paidDate = dsLater.date; payRef = "Credit " + dsLater.date + " · " + P(dsLater.credit); payWhy = "Paid in full with the later LandBank report it reappeared in"; }
+        else if (sh) { pay = "Unpaid"; payRef = "Credit " + sh.line.date + " " + (sh.line.time || "").slice(0, 8) + " · " + P(sh.line.credit); payWhy = "Withheld: the credit for its day was short by exactly the held items, including this one"; }
+        else if (dsOwn && Math.abs(dsOwn.short) < 0.005) { pay = "Fully Paid"; paid = x.discount; paidDate = dsOwn.date; payRef = "Credit " + dsOwn.date + " · " + P(dsOwn.credit); payWhy = "Its day's credit paid the LandBank report in full, so it was not withheld"; }
+        else if (dsOwn) { payRef = "Credit " + dsOwn.date + " · " + P(dsOwn.credit); payWhy = "Its day's credit was short by " + P(dsOwn.short) + ", but the shortfall can't be tied to this item yet"; }
+        else payWhy = m.lb ? "No bank credit found yet for its LandBank day" + (lastStmt ? " (statement runs to " + lastStmt + ")" : "") : "Not found in any LandBank report, so its bank credit can't be identified";
+      } else if (x.sys && x.sys.pay) { pay = x.sys.pay; paid = x.sys.paid || 0; paidDate = x.sys.paidDate || ""; payRef = x.sys.payRef || ""; payWhy = (x.sys.payWhy || "") + " (checked against the bank statement on " + String(x.sys.ts || "").slice(0, 10) + ")"; }
+      else payWhy = "Bank evidence is checked when a System Administrator opens this page";
+      if (!collectible && !man.pay) { pay = "Not collectible"; paid = 0; payWhy = proc + " by LandBank: not counted as a collectible"; }
+      const balance = collectible ? R.r2(x.discount - paid) : 0;
+      const age = x.date ? Math.max(0, dayDiff(x.date, today)) : 0;
+      const fu = follows.find((f) => (f.items || []).includes(x.id)) || null;
+      const fuStatus = fu ? fu.status : "Not yet followed up";
+      const alerts = [];
+      if (balance > 0.004) {
+        if (age > od) alerts.push("Over " + od + " days");
+        if (proc === "For Validation" && age > od) alerts.push("For Validation " + age + " days");
+        if (proc === "Validated" && pay !== "Fully Paid") alerts.push("Validated, not yet reimbursed");
+        if (pay === "Partially Paid") alerts.push("Partially reimbursed");
+        if (!m.lb) alerts.push("Not in any LandBank report");
+        if (m.flags.some((f) => /disagree/.test(f))) alerts.push("Conflicting amounts");
+        if (age > od && (!fu || fu.status === "Not yet followed up")) alerts.push("Never followed up");
+        else if (fu && fu.status !== "Resolved" && fu.next && fu.next < today) alerts.push("Follow-up due " + fu.next);
+      }
+      const urgent = balance > 0.004 && (age > od * 2 || (age > od && (!fu || fu.status === "Not yet followed up")));
+      return { x, m, proc, procWhy, collectible, pay, paid, paidDate, payRef, payWhy, balance, age, band: excBand(age), fu, fuStatus, alerts, urgent };
+    });
+  }
+  /** Save the bank-checked payment result on each item, so HR sees it too and changes are kept in the history. */
+  async function excSyncPayments(rows) {
+    if (!S.isAdmin || !S.bank.lines.length || S._excSync || S.ro) return;
+    const now = nowIso(), changed = [];
+    for (const r of rows) {
+      if ((r.x.manual || {}).pay) continue;
+      const sys = { pay: r.pay, paid: r.paid, paidDate: r.paidDate, payRef: r.payRef, payWhy: r.payWhy };
+      const old = r.x.sys || {};
+      if (old.pay === sys.pay && cts(old.paid) === cts(sys.paid) && (old.payRef || "") === (sys.payRef || "")) continue;
+      const hist = (r.x.hist || []).concat(old.pay !== sys.pay ? [{ ts: now, change: "Payment → " + sys.pay + (sys.payRef ? " (" + sys.payRef + ")" : ""), source: "Bank statement check", by: "System" }] : []);
+      changed.push([r.x, Object.assign({}, r.x, { sys: Object.assign({ ts: now }, sys), hist })]);
+    }
+    if (!changed.length) return;
+    S._excSync = true;
+    try {
+      if (await bulkPut("exceptions", changed.map(([, n]) => { const d = Object.assign({}, n); delete d.id; delete d._site; return [n.id, clean(d)]; }))) for (const [o, n] of changed) Object.assign(o, n);
+    } finally { S._excSync = false; }
+  }
+  async function uploadExceptionFile(file) {
+    try {
+      toast("Reading " + file.name + "…"); await tick();
+      const sheets = await readSheetRows(file); if (!sheets) return;
+      let p = null, raw = null; for (const aoa of sheets) { p = window.Bank.parseExceptions(aoa); if (p && p.items.length) { raw = aoa; break; } }
+      if (!p || !p.items.length) return toast(file.name + ": no exception rows found. Expected the LandBank Exception Batch Transaction Report (Station Code, LBP Reference No., Computed Discount, Transaction Date).", "err");
+      const total = R.r2(p.items.reduce((a, x) => a + x.discount, 0));
+      const sig = p.items.map((x) => [x.id, x.remarks, x.discount].join("|")).sort().join("\n");
+      let h1 = 0x811c9dc5, h2 = 0x1000193; for (let i = 0; i < sig.length; i++) { const c = sig.charCodeAt(i); h1 = Math.imul(h1 ^ c, 16777619); h2 = Math.imul(h2 ^ c, 2246822519); }
+      const fid = "ef_" + (h1 >>> 0).toString(36) + (h2 >>> 0).toString(36);
+      if (excFiles().some((f) => f.id === fid)) return toast(file.name + " was already uploaded with the same contents — nothing new.", "warn");
+      const now = nowIso(), who = (S.profile && (S.profile.full_name || S.profile.email)) || S.me.name || "";
+      const stations = Array.from(new Set(p.items.map((x) => x.station)));
+      const fileDoc = { kind: "file", name: file.name, station: stations.length === 1 ? stations[0] : "", stations, uploadedAt: now, by: who, count: p.items.length, total, rows: raw.slice(0, 2000).map((r) => (r || []).map((v) => (v == null ? "" : typeof v === "number" ? v : String(v)))) };
+      const byId = new Map(excItems().map((x) => [x.id, x]));
+      let added = 0, updated = 0, same = 0; const out = [];
+      for (const it of p.items) {
+        const o = byId.get(it.id);
+        if (!o) {
+          added++;
+          out.push([it.id, Object.assign({}, it, { kind: "item", files: [fid], firstFile: file.name, firstSeen: now, lastSeen: now, remarksLog: [{ remarks: it.remarks, file: file.name, ts: now }], hist: [{ ts: now, change: "Added · " + (it.remarks || "no remark") + " · " + P(it.discount), source: "Exception report " + file.name, by: who }] })]);
+        } else {
+          const n = Object.assign({}, o, { files: Array.from(new Set((o.files || []).concat(fid))), lastSeen: now });
+          const ch = [];
+          if ((o.remarks || "") !== (it.remarks || "")) { ch.push("Remark “" + (o.remarks || "—") + "” → “" + (it.remarks || "—") + "”"); n.remarks = it.remarks; n.remarksLog = (o.remarksLog || []).concat([{ remarks: it.remarks, file: file.name, ts: now }]); }
+          if (cts(o.discount) !== cts(it.discount)) { ch.push("Amount " + P(o.discount) + " → " + P(it.discount) + " (flagged for review)"); n.amountConflict = { was: o.discount, now: it.discount, file: file.name }; n.discount = it.discount; }
+          if (ch.length) { updated++; n.hist = (o.hist || []).concat(ch.map((c) => ({ ts: now, change: c, source: "Exception report " + file.name, by: who }))); } else same++;
+          out.push([it.id, n]);
+        }
+      }
+      const docs = out.map(([id, d]) => { const c = Object.assign({}, d); delete c.id; delete c._site; return [id, clean(c)]; });
+      if (!(await bulkPut("exceptions", docs.concat([[fid, clean(fileDoc)]])))) return;
+      const map = new Map(excAll().map((x) => [x.id, x]));
+      for (const [id, d] of out) map.set(id, Object.assign({ id }, d));
+      map.set(fid, Object.assign({ id: fid }, fileDoc));
+      S.bank.exceptions = Array.from(map.values());
+      await audit("EXCEPTION_UPLOAD", file.name + ": " + p.items.length + " held transaction(s), " + P(total) + " (" + stations.map(stName).join(", ") + "); " + added + " new, " + updated + " changed, " + same + " already on file.");
+      toast(file.name + ": " + added + " new, " + updated + " updated" + (same ? ", " + same + " already on file" : "") + ".", "ok");
+    } catch (e) { console.error(e); toast("Could not read " + file.name + ": " + e.message, "err"); }
+  }
+  async function excSave(x, patch, histEntry) {
+    const n = Object.assign({}, x, patch, { hist: (x.hist || []).concat(histEntry ? [Object.assign({ ts: nowIso(), by: (S.profile && (S.profile.full_name || S.profile.email)) || S.me.name || "" }, histEntry)] : []) });
+    const d = Object.assign({}, n); delete d.id; delete d._site;
+    if (!(await put("exceptions", x.id, clean(d)))) return false;
+    Object.assign(x, n); return true;
+  }
+  function excFilter(rows) {
+    const F = S.exc;
+    const q = (F.q || "").trim().toLowerCase();
+    return rows.filter((r) => {
+      const x = r.x;
+      if (S.filter.station && x.station !== S.filter.station) return false;
+      if (F.from && x.date < F.from) return false;
+      if (F.to && x.date > F.to) return false;
+      if (F.rfrom && (x.firstSeen || "").slice(0, 10) < F.rfrom) return false;
+      if (F.rto && (x.firstSeen || "").slice(0, 10) > F.rto) return false;
+      if (F.proc && r.proc !== F.proc) return false;
+      if (F.pay === "_open" && !(r.balance > 0.004)) return false;
+      if (F.pay === "_unmatched" && r.m.lb) return false;
+      if (F.pay === "_urgent" && !r.urgent) return false;
+      if (F.pay && F.pay[0] !== "_" && r.pay !== F.pay) return false;
+      if (q && ![x.inv, x.ref, x.plate, stName(x.station), x.station].some((v) => String(v || "").toLowerCase().includes(q))) return false;
+      return true;
+    });
+  }
+  const excSorts = { age: (a, b) => b.age - a.age || b.balance - a.balance, amount: (a, b) => b.balance - a.balance || b.age - a.age, date: (a, b) => a.x.date.localeCompare(b.x.date) || a.x.station.localeCompare(b.x.station), newest: (a, b) => b.x.date.localeCompare(a.x.date) };
+  function excSummary(rows) {
+    const sum = (f, g) => R.r2(rows.filter(f).reduce((a, r) => a + g(r), 0));
+    const col = rows.filter((r) => r.collectible);
+    const notPaidBal = (r) => r.balance;
+    return {
+      n: rows.length, total: sum(() => true, (r) => r.x.discount),
+      forVal: R.r2(col.filter((r) => r.proc !== "Validated").reduce((a, r) => a + notPaidBal(r), 0)),
+      validatedUnpaid: R.r2(col.filter((r) => r.proc === "Validated").reduce((a, r) => a + notPaidBal(r), 0)),
+      reimbursed: sum(() => true, (r) => r.paid),
+      unpaid: sum((r) => r.pay === "Unpaid", (r) => r.balance), verify: sum((r) => r.pay === "For Verification", (r) => r.balance),
+      partial: sum((r) => r.pay === "Partially Paid", (r) => r.balance), partialN: rows.filter((r) => r.pay === "Partially Paid").length,
+      unmatched: sum((r) => !r.m.lb, (r) => r.x.discount), unmatchedN: rows.filter((r) => !r.m.lb).length,
+      outstanding: R.r2(col.reduce((a, r) => a + r.balance, 0)),
+      overdue: sum((r) => r.balance > 0.004 && r.age > excOverdue(), (r) => r.balance), overdueN: rows.filter((r) => r.balance > 0.004 && r.age > excOverdue()).length,
+      disapproved: sum((r) => !r.collectible, (r) => r.x.discount), disapprovedN: rows.filter((r) => !r.collectible).length,
+      forValN: col.filter((r) => r.proc !== "Validated" && r.balance > 0.004).length, valN: col.filter((r) => r.proc === "Validated" && r.balance > 0.004).length, paidN: rows.filter((r) => r.paid > 0.004).length
+    };
+  }
+  /** The three collectibles figures (main Dashboard and the top of Exception Monitoring). */
+  function excThreeHtml(rows, link) {
+    const s = excSummary(rows);
+    const box = (n, t, v, sub, cls) => '<div class="card kpi ' + cls + '"><div class="lb">' + n + " · " + t + '</div><div class="v">' + P(v) + '</div><div class="s">' + sub + "</div></div>";
+    return '<div class="card gap16"><div class="hd"><h3>DOE subsidy collectibles held by LandBank</h3><span class="sub">From uploaded Exception Batch Reports · ' + N(s.n) + " transaction(s)</span>" + (link ? '<span class="grow"></span><a href="#exc" data-nav="exc" class="btn sm">Open Exception Monitoring</a>' : "") + '</div><div class="bd"><div class="grid g3">' +
+      box(1, "For Validation", s.forVal, "Still being processed or held · " + N(s.forValN), "") +
+      box(2, "Validated but Unpaid", s.validatedUnpaid, "Accepted by LandBank, not yet credited · " + N(s.valN), "") +
+      box(3, "Actually Reimbursed", s.reimbursed, "Proven by a bank credit or verified record · " + N(s.paidN), "good") + "</div>" +
+      '<div class="row small" style="gap:18px;flex-wrap:wrap;margin-top:10px"><span>Total outstanding collectibles <b>' + P(s.outstanding) + "</b></span><span>Partially reimbursed (balance) <b>" + P(s.partial) + "</b></span><span>Overdue (over " + excOverdue() + " days) <b class=\"" + (s.overdue > 0.004 ? "neg" : "") + "\">" + P(s.overdue) + "</b></span><span>Disapproved / rejected <b>" + P(s.disapproved) + "</b></span><span>Exception transactions <b>" + N(s.n) + "</b></span></div>" +
+      '<div class="xs muted" style="margin-top:6px">The three figures never overlap: 1 + 2 + 3 = ' + P(R.r2(s.forVal + s.validatedUnpaid + s.reimbursed)) + " (total exception amount, excluding disapproved / rejected). Validation is never counted as payment.</div></div></div>";
+  }
+  function excDashCard() {
+    if (!canExc() || !excItems().length) return "";
+    try { return excThreeHtml(excRows().filter((r) => !S.filter.station || r.x.station === S.filter.station), true); } catch (e) { console.warn(e); return ""; }
+  }
+  function vExc(el) {
+    if (!canExc()) { el.innerHTML = '<div class="card"><div class="bd"><div class="empty">Exception Monitoring is available to System and HR Administrators.</div></div></div>'; return; }
+    S.exc = S.exc || { tab: "tx", q: "", proc: "", pay: "", from: "", to: "", rfrom: "", rto: "", sort: "age", page: 0 };
+    const F = S.exc;
+    const all = excRows();
+    excSyncPayments(all).catch((e) => console.warn(e));
+    const scope = all.filter((r) => !S.filter.station || r.x.station === S.filter.station);
+    const rows = excFilter(all).sort(excSorts[F.sort] || excSorts.age);
+    const s = excSummary(rows);
+    const kpi = (lb, v, sub, cls) => '<div class="card kpi ' + (cls || "") + '"><div class="lb">' + lb + '</div><div class="v">' + v + '</div><div class="s">' + sub + "</div></div>";
+    const canUp = !S.ro;
+    const inferred = (() => { if (!S.isAdmin || !S.bank.lines.length) return null; try { const res = bankResult(); const xs = res.credits.filter((r) => bkMatched(r) && r.short > 0.004 && r.heldSource !== "exception" && (!S.filter.station || (r.key || "").startsWith(S.filter.station + "|"))); return { n: xs.length, amt: R.r2(xs.reduce((a, r) => a + r.short, 0)) }; } catch (e) { return null; } })();
+    const files = excFiles();
+    const head = '<div class="card gap16"><div class="hd" style="flex-wrap:wrap;gap:8px"><h3>Exception Batch Reports</h3><span class="sub">' + N(files.length) + " file(s) · " + N(excItems().length) + " held transaction(s) on file</span><span class=\"grow\"></span>" +
+      (canUp ? '<label class="btn primary">' + ic("file") + 'Upload Exception Batch Report<input type="file" id="ex-up" accept=".xlsx,.xls,.csv" multiple class="hidden"></label>' : "") +
+      '<button class="btn" id="ex-xl">' + ic("dl") + "Export to Excel</button></div><div class=\"bd small muted\">Locked files open with the station code automatically. Re-uploading a report never counts a transaction twice; a changed remark (for example For Validation → Validated) is recorded in the item's history." + (S.isAdmin ? "" : " Payment status is checked against the bank statement whenever a System Administrator opens this page.") + "</div></div>";
+    if (!excItems().length) {
+      el.innerHTML = head + '<div class="card"><div class="bd"><div class="empty">No Exception Batch Reports uploaded yet. Upload LandBank\'s Exception Batch Transaction Reports (May 2026 onward) to see what LandBank is holding, what it has paid back, and what is still owed.</div></div></div>';
+      return excBind(el, rows);
+    }
+    const tabs = [["tx", "Transactions"], ["aging", "Aging & collection"], ["fu", "Follow-ups"], ["files", "Uploaded reports"]];
+    let body = "";
+    if (F.tab === "tx") body = excTxHtml(rows);
+    else if (F.tab === "aging") body = excAgingHtml(excFilter(all));
+    else if (F.tab === "fu") body = excFuHtml(all);
+    else body = excFilesHtml(files);
+    el.innerHTML = head + excThreeHtml(scope, false) +
+      '<div class="grid g4 gap16">' +
+      kpi("Exception transactions", N(s.n), P(s.total) + " total exception amount") +
+      kpi("Unpaid (withheld)", P(s.unpaid), "proven withheld from a bank credit") +
+      kpi("For verification", P(s.verify), "no bank evidence either way yet") +
+      kpi("Partially paid (balance)", P(s.partial), N(s.partialN) + " transaction(s)") +
+      kpi("Unmatched", P(s.unmatched), N(s.unmatchedN) + " not in any LandBank report", s.unmatchedN ? "bad" : "") +
+      kpi("Overdue", P(s.overdue), N(s.overdueN) + " over " + excOverdue() + " days", s.overdueN ? "bad" : "") +
+      kpi("Disapproved / rejected", P(s.disapproved), N(s.disapprovedN) + " · not collectible") +
+      kpi("Actually reimbursed", P(s.reimbursed), N(s.paidN) + " transaction(s)", "good") + "</div>" +
+      (inferred && inferred.n ? '<div class="banner info">Not yet confirmed by an exception report: <b>' + N(inferred.n) + " bank credit(s)</b> came in short by <b>" + P(inferred.amt) + "</b> in total (Bank Statement › short). They are shown there only and are not added to the figures above until an exception report confirms them.</div>" : "") +
+      '<div class="tabs gap16" style="margin-bottom:12px">' + tabs.map(([k, t]) => '<button data-ext="' + k + '" class="' + (F.tab === k ? "on" : "") + '">' + t + (k === "fu" ? " (" + excFollows().length + ")" : "") + "</button>").join("") + "</div>" + body;
+    excBind(el, rows, all);
+  }
+  function excTxHtml(rows) {
+    const F = S.exc;
+    const PAGE = 100, pages = Math.max(1, Math.ceil(rows.length / PAGE)); if (F.page >= pages) F.page = 0;
+    const view = rows.slice(F.page * PAGE, F.page * PAGE + PAGE);
+    const opt = (v, t, cur) => '<option value="' + esc(v) + '"' + (cur === v ? " selected" : "") + ">" + esc(t) + "</option>";
+    const sel = (S.exc.sel = S.exc.sel || new Set());
+    return '<div class="card"><div class="hd" style="flex-wrap:wrap;gap:8px"><div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;width:100%">' +
+      '<input type="search" id="ex-q" placeholder="Invoice, LBP reference, plate" value="' + esc(F.q) + '" style="width:210px">' +
+      '<label class="small muted">Transaction date <input type="date" id="ex-from" value="' + esc(F.from) + '"> – <input type="date" id="ex-to" value="' + esc(F.to) + '"></label>' +
+      '<label class="small muted">Report uploaded <input type="date" id="ex-rfrom" value="' + esc(F.rfrom) + '"> – <input type="date" id="ex-rto" value="' + esc(F.rto) + '"></label>' +
+      '<select id="ex-proc">' + opt("", "All processing", F.proc) + PROC.map((p) => opt(p, p, F.proc)).join("") + "</select>" +
+      '<select id="ex-pay">' + opt("", "All payment", F.pay) + opt("_open", "Outstanding only", F.pay) + opt("_urgent", "Needs immediate follow-up", F.pay) + opt("_unmatched", "Not in any LandBank report", F.pay) + PAY.concat(["Not collectible"]).map((p) => opt(p, p, F.pay)).join("") + "</select>" +
+      '<select id="ex-sort">' + opt("age", "Oldest first", F.sort) + opt("amount", "Largest balance first", F.sort) + opt("date", "Transaction date ↑", F.sort) + opt("newest", "Transaction date ↓", F.sort) + "</select>" +
+      (F.q || F.from || F.to || F.rfrom || F.rto || F.proc || F.pay ? '<button class="btn sm ghost" id="ex-clr">Clear</button>' : "") + '<span class="grow"></span>' +
+      (S.ro ? "" : '<button class="btn sm" id="ex-fu-sel"' + (sel.size ? "" : " disabled") + ">Record follow-up" + (sel.size ? " (" + sel.size + ")" : "") + "</button>") + "</div>" + '<div style="width:100%">' + legend() + "</div></div>" +
+      '<div class="bd flush"><div class="tbl-wrap" style="max-height:62vh"><table class="t"><thead><tr><th><input type="checkbox" id="ex-all" title="Select all on this page"></th><th>Site</th><th>Txn date</th><th>Invoice</th><th>LBP reference</th><th>Batch</th><th class="n">Amount</th><th>Reason</th><th>Processing</th><th>Payment</th><th>Date paid</th><th class="n">Balance</th><th>Aging</th><th>Follow-up</th></tr></thead><tbody>' +
+      (view.length ? view.map((r) => { const x = r.x; return '<tr data-exr="' + esc(x.id) + '" style="cursor:pointer"><td onclick="event.stopPropagation()"><input type="checkbox" data-exs="' + esc(x.id) + '"' + (sel.has(x.id) ? " checked" : "") + "></td><td class=\"small\">" + (r.urgent ? '<span title="Needs immediate follow-up" style="color:var(--critical)">●</span> ' : "") + esc(stName(x.station)) + '</td><td style="white-space:nowrap">' + esc(x.date) + '</td><td>' + esc(x.inv || "N/A") + '</td><td class="xs">' + esc(x.ref || "N/A") + '</td><td class="xs muted">N/A</td><td class="n">' + P(x.discount) + '</td><td class="small">' + esc(x.remarks || "N/A") + "</td><td>" + xchip(r.proc, PROC_CLS[r.proc]) + "</td><td>" + (!r.m.lb && r.balance > 0.004 && r.pay !== "Fully Paid" ? xchip("Unmatched", "critical") + " " : "") + xchip(r.pay, PAY_CLS[r.pay]) + '</td><td class="small">' + esc(r.paidDate || "") + '</td><td class="n">' + (r.collectible ? P(r.balance) : "—") + '</td><td class="small" style="white-space:nowrap">' + (r.balance > 0.004 ? esc(r.band) + " · " + r.age + " d" : "—") + '</td><td class="small">' + esc(r.fuStatus) + (r.alerts.length ? '<div class="xs" style="color:var(--critical-ink)">' + esc(r.alerts.slice(0, 2).join(" · ")) + "</div>" : "") + "</td></tr>"; }).join("") : '<tr><td colspan="14"><div class="empty small">No exception transactions match these filters.</div></td></tr>') +
+      (rows.length ? '</tbody><tfoot><tr><td colspan="6">' + N(rows.length) + ' transaction(s)</td><td class="n">' + P(R.r2(rows.reduce((a, r) => a + r.x.discount, 0))) + '</td><td colspan="4"></td><td class="n">' + P(R.r2(rows.reduce((a, r) => a + r.balance, 0))) + '</td><td colspan="2"></td></tr></tfoot>' : "</tbody>") + "</table></div>" +
+      (pages > 1 ? '<div class="row small" style="gap:8px;padding:8px 12px"><button class="btn sm" id="ex-prev"' + (F.page ? "" : " disabled") + ">‹ Prev</button><span>Page " + (F.page + 1) + " of " + pages + '</span><button class="btn sm" id="ex-next"' + (F.page < pages - 1 ? "" : " disabled") + ">Next ›</button></div>" : "") + "</div></div>";
+    function legend() { return '<div class="row xs" style="gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px"><span class="muted">Legend:</span>' + xchip("Fully Paid", "good") + xchip("Unpaid / pending", "warn") + xchip("For Validation", "serious") + xchip("Unmatched / unresolved", "critical") + xchip("For Review", "info") + '<span class="muted">● needs immediate follow-up · click a row for its evidence trail</span></div>'; }
+  }
+  function excAgingHtml(rows) {
+    const open = rows.filter((r) => r.balance > 0.004);
+    const bands = EXC_BANDS.map((b) => { const xs = open.filter((r) => r.band === b[2]); return [b[2], xs.length, R.r2(xs.reduce((a, r) => a + r.balance, 0))]; });
+    const top = open.slice().sort((a, b) => (b.urgent ? 1 : 0) - (a.urgent ? 1 : 0) || b.age - a.age || b.balance - a.balance).slice(0, 15);
+    // monthly summary, May 2026 to this month
+    const months = []; const t = todayIso().slice(0, 7); for (let y = 2026, m = 5; (y + "-" + String(m).padStart(2, "0")) <= t; m++) { if (m > 12) { m = 1; y++; } months.push(y + "-" + String(m).padStart(2, "0")); }
+    const covered = (mo) => Array.from(new Set(rows.filter((r) => r.x.date.slice(0, 7) === mo).map((r) => stName(r.x.station))));
+    const mrow = (mo) => { const xs = rows.filter((r) => r.x.date.slice(0, 7) === mo); if (!xs.length) return "<tr><td>" + monthName(mo) + '</td><td class="n muted">—</td><td class="n muted">—</td><td class="n muted">—</td><td class="n muted">—</td><td class="small muted">No exception report on file</td></tr>'; const c = xs.filter((r) => r.collectible); return "<tr><td>" + monthName(mo) + '</td><td class="n">' + P(R.r2(xs.reduce((a, r) => a + r.x.discount, 0))) + '</td><td class="n">' + P(R.r2(xs.reduce((a, r) => a + r.paid, 0))) + '</td><td class="n">' + P(R.r2(c.reduce((a, r) => a + r.balance, 0))) + '</td><td class="n">' + P(R.r2(c.filter((r) => r.proc !== "Validated").reduce((a, r) => a + r.balance, 0))) + '</td><td class="small">' + esc(covered(mo).join(", ")) + "</td></tr>"; };
+    return '<div class="grid g2 gap16"><div class="card"><div class="hd"><h3>Collection aging</h3><span class="sub">Outstanding only · fully paid excluded · days from transaction date</span></div><div class="bd flush"><table class="t"><thead><tr><th>Age</th><th class="n">Transactions</th><th class="n">Outstanding</th></tr></thead><tbody>' +
+      bands.map(([b, n, a]) => "<tr><td>" + b + '</td><td class="n">' + N(n) + '</td><td class="n">' + P(a) + "</td></tr>").join("") + '</tbody><tfoot><tr><td>Total outstanding</td><td class="n">' + N(open.length) + '</td><td class="n">' + P(R.r2(open.reduce((a, r) => a + r.balance, 0))) + "</td></tr></tfoot></table></div></div>" +
+      '<div class="card"><div class="hd"><h3>Needs attention first</h3><span class="sub">Immediate follow-up, then oldest and largest</span></div><div class="bd flush"><div class="tbl-wrap" style="max-height:40vh"><table class="t"><thead><tr><th>Site</th><th>Invoice</th><th class="n">Balance</th><th class="n">Age</th><th>Why flagged</th></tr></thead><tbody>' +
+      (top.length ? top.map((r) => '<tr data-exr="' + esc(r.x.id) + '" style="cursor:pointer"><td class="small">' + (r.urgent ? '<span style="color:var(--critical)">●</span> ' : "") + esc(stName(r.x.station)) + "</td><td>" + esc(r.x.inv || "N/A") + '</td><td class="n">' + P(r.balance) + '</td><td class="n">' + r.age + ' d</td><td class="small">' + esc(r.alerts.join(" · ") || r.proc) + "</td></tr>").join("") : '<tr><td colspan="5"><div class="empty small">Nothing outstanding.</div></td></tr>') + "</tbody></table></div></div></div></div>" +
+      '<div class="card gap16"><div class="hd"><h3>Monthly collection summary</h3><span class="sub">By transaction month · ' + (S.filter.station ? esc(stName(S.filter.station)) : "all sites (consolidated)") + ' — use the Station filter at the top for one site</span></div><div class="bd flush"><table class="t"><thead><tr><th>Month</th><th class="n">Total exception amount</th><th class="n">Total paid</th><th class="n">Total unpaid</th><th class="n">For Validation</th><th>Sites with reports on file</th></tr></thead><tbody>' +
+      months.map(mrow).join("") + '</tbody><tfoot><tr><td>Total</td><td class="n">' + P(R.r2(rows.reduce((a, r) => a + r.x.discount, 0))) + '</td><td class="n">' + P(R.r2(rows.reduce((a, r) => a + r.paid, 0))) + '</td><td class="n">' + P(R.r2(rows.filter((r) => r.collectible).reduce((a, r) => a + r.balance, 0))) + '</td><td class="n">' + P(R.r2(rows.filter((r) => r.collectible && r.proc !== "Validated").reduce((a, r) => a + r.balance, 0))) + '</td><td></td></tr></tfoot></table><div class="xs muted" style="padding:8px 12px">“—” means no exception report for that month is on file, so the figure is unknown, not zero.</div></div></div>';
+  }
+  function excFuHtml(all) {
+    const fus = excFollows().filter((f) => !S.filter.station || (f.items || []).some((id) => { const r = all.find((x) => x.x.id === id); return r && r.x.station === S.filter.station; }));
+    const cnt = {}; for (const r of all.filter((r) => r.balance > 0.004 && (!S.filter.station || r.x.station === S.filter.station))) cnt[r.fuStatus] = (cnt[r.fuStatus] || 0) + 1;
+    return '<div class="card"><div class="hd" style="flex-wrap:wrap;gap:8px"><h3>LandBank follow-ups</h3><span class="sub">' + FU_STATUS.map((s) => esc(s) + " · " + N(cnt[s] || 0)).join("  |  ") + ' (outstanding transactions)</span><span class="grow"></span>' + (S.ro ? "" : '<button class="btn primary sm" id="ex-fu-new">Record follow-up</button>') + '</div><div class="bd flush"><div class="tbl-wrap" style="max-height:60vh"><table class="t"><thead><tr><th>Date</th><th>Transactions</th><th class="n">Amount</th><th>LandBank contact / dept.</th><th>Remarks</th><th>Latest response</th><th>Next follow-up</th><th>Responsible</th><th>Status</th><th>Recorded by</th></tr></thead><tbody>' +
+      (fus.length ? fus.map((f) => { const xs = (f.items || []).map((id) => all.find((r) => r.x.id === id)).filter(Boolean); return '<tr data-exfu="' + esc(f.id) + '" style="cursor:pointer"><td style="white-space:nowrap">' + esc(f.date || "") + '</td><td class="small">' + N(xs.length) + " · " + esc(Array.from(new Set(xs.map((r) => stName(r.x.station)))).join(", ")) + '<div class="xs muted">' + esc(xs.slice(0, 4).map((r) => r.x.inv || r.x.ref).join(", ") + (xs.length > 4 ? " …" : "")) + '</div></td><td class="n">' + P(f.amount) + '</td><td class="small">' + esc(f.contact || "") + '</td><td class="small">' + esc(f.remarks || "") + '</td><td class="small">' + esc(f.response || "") + '</td><td class="small' + (f.status !== "Resolved" && f.next && f.next < todayIso() ? " neg" : "") + '">' + esc(f.next || "") + '</td><td class="small">' + esc(f.person || "") + "</td><td>" + xchip(f.status, f.status === "Resolved" ? "good" : f.status === "Escalated" ? "critical" : "warn") + '</td><td class="xs muted">' + esc(f.by || "") + "<br>" + esc(String(f.ts || "").slice(0, 10)) + "</td></tr>"; }).join("") : '<tr><td colspan="10"><div class="empty small">No follow-ups recorded yet. Select transactions on the Transactions tab and choose “Record follow-up”, or use the button above.</div></td></tr>') +
+      '</tbody></table></div><div class="xs muted" style="padding:8px 12px">One follow-up can cover several transactions. Every follow-up is kept, so resolved items are not chased again. Click a follow-up to update its response or status (the earlier version stays in its history).</div></div></div>';
+  }
+  function excFilesHtml(files) {
+    return '<div class="card"><div class="hd"><h3>Uploaded Exception Batch Reports</h3><span class="sub">The rows read from each file are kept exactly as uploaded, for audit</span></div><div class="bd flush"><div class="tbl-wrap"><table class="t"><thead><tr><th>Uploaded</th><th>File</th><th>Station(s)</th><th class="n">Transactions</th><th class="n">Total</th><th>By</th><th></th></tr></thead><tbody>' +
+      (files.length ? files.map((f) => '<tr><td class="small" style="white-space:nowrap">' + esc(String(f.uploadedAt || "").slice(0, 16).replace("T", " ")) + "</td><td>" + esc(f.name) + '</td><td class="small">' + esc((f.stations || []).map(stName).join(", ")) + '</td><td class="n">' + N(f.count) + '</td><td class="n">' + P(f.total) + '</td><td class="small">' + esc(f.by || "") + '</td><td><button class="btn sm" data-exf="' + esc(f.id) + '">View rows</button></td></tr>').join("") : '<tr><td colspan="7"><div class="empty small">No files uploaded yet.</div></td></tr>') + "</tbody></table></div></div></div>";
+  }
+  function excBind(el, rows, all) {
+    const F = S.exc;
+    const up = $("#ex-up", el); if (up) up.addEventListener("change", async (e) => { for (const f of Array.from(e.target.files)) await uploadExceptionFile(f); S._excIdx = null; render(); });
+    const xl = $("#ex-xl", el); if (xl) xl.addEventListener("click", () => excExport(rows));
+    $$("[data-ext]", el).forEach((b) => b.addEventListener("click", () => { F.tab = b.dataset.ext; render(); }));
+    const on = (id, k, ev) => { const e = $(id, el); if (e) e.addEventListener(ev || "change", (x) => { F[k] = x.target.value; F.page = 0; render(); if (ev === "input") { const n = $(id); if (n) { n.focus(); n.setSelectionRange(n.value.length, n.value.length); } } }); };
+    on("#ex-q", "q", "input"); on("#ex-from", "from"); on("#ex-to", "to"); on("#ex-rfrom", "rfrom"); on("#ex-rto", "rto"); on("#ex-proc", "proc"); on("#ex-pay", "pay"); on("#ex-sort", "sort");
+    const clr = $("#ex-clr", el); if (clr) clr.addEventListener("click", () => { Object.assign(F, { q: "", from: "", to: "", rfrom: "", rto: "", proc: "", pay: "", page: 0 }); render(); });
+    const pv = $("#ex-prev", el); if (pv) pv.addEventListener("click", () => { F.page--; render(); });
+    const nx = $("#ex-next", el); if (nx) nx.addEventListener("click", () => { F.page++; render(); });
+    $$("[data-exr]", el).forEach((tr) => tr.addEventListener("click", () => { const r = (all || rows).find((x) => x.x.id === tr.dataset.exr); if (r) excDetail(r); }));
+    $$("[data-exs]", el).forEach((cb) => cb.addEventListener("change", () => { if (cb.checked) F.sel.add(cb.dataset.exs); else F.sel.delete(cb.dataset.exs); render(); }));
+    const ea = $("#ex-all", el); if (ea) ea.addEventListener("change", () => { $$("[data-exs]", el).forEach((cb) => { if (ea.checked) F.sel.add(cb.dataset.exs); else F.sel.delete(cb.dataset.exs); }); render(); });
+    const fs = $("#ex-fu-sel", el); if (fs) fs.addEventListener("click", () => excFollowForm(null, Array.from(F.sel), all || rows));
+    const fn = $("#ex-fu-new", el); if (fn) fn.addEventListener("click", () => excFollowForm(null, [], all || rows));
+    $$("[data-exfu]", el).forEach((tr) => tr.addEventListener("click", () => { const f = excFollows().find((x) => x.id === tr.dataset.exfu); if (f) excFollowForm(f, f.items || [], all || rows); }));
+    $$("[data-exf]", el).forEach((b) => b.addEventListener("click", () => { const f = excFiles().find((x) => x.id === b.dataset.exf); if (!f) return; const rs = f.rows || []; modal('<div class="mh"><h3>' + esc(f.name) + '</h3></div><div class="mb"><div class="small muted" style="margin-bottom:8px">Uploaded ' + esc(String(f.uploadedAt || "").slice(0, 16).replace("T", " ")) + " by " + esc(f.by || "") + " · " + N(f.count) + ' transaction(s). Rows exactly as read from the file:</div><div class="tbl-wrap" style="max-height:60vh"><table class="t">' + rs.map((r, i) => "<tr>" + r.map((v) => (i === 0 ? "<th>" : "<td class=\"small\">") + esc(v) + (i === 0 ? "</th>" : "</td>")).join("") + "</tr>").join("") + '</table></div></div><div class="mf"><button class="btn" data-close>Close</button></div>', { wide: true }); }));
+  }
+  function excDetail(r) {
+    const x = r.x, m = r.m, me = S.profile ? S.profile.full_name || S.profile.email : S.me.name;
+    const step = (n, t, st, cls, body) => '<div style="display:flex;gap:10px;margin:8px 0"><div style="width:22px;height:22px;border-radius:50%;background:#f0f0ec;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;flex:none">' + n + '</div><div style="flex:1"><div><b>' + t + "</b> " + xchip(st, cls) + '</div><div class="small muted">' + body + "</div></div></div>";
+    const lb = m.lb;
+    const steps =
+      step(1, "Site Report", lb && lb.siteMatched ? "Found" : lb ? "Not matched" : "—", lb && lb.siteMatched ? "good" : "neutral", lb ? (lb.siteMatched ? "Reconciliation matched this LandBank transaction to the Site Report" + (lb.siteInvoice ? " (invoice " + esc(lb.siteInvoice) + ")" : "") + "." : "Reconciliation did not match this LandBank transaction to a Site Report line.") : "Can't check without a LandBank match.") +
+      step(2, "LandBank daily report", lb ? "Found" : "Not found", lb ? (m.flags.length ? "info" : "good") : "critical", lb ? esc(lb.file || "") + " · " + esc(lb.date) + " · " + P(lb.amount) + (lb.time ? " · " + esc(lb.time) : "") + (lb.plate ? " · plate " + esc(lb.plate) : "") + " · matched by " + esc(m.how) + "." + (m.later.length ? " Appears again in: " + m.later.map((c) => esc(c.date + " (" + (c.file || "") + ")")).join(", ") + "." : "") : "Searched every uploaded LandBank report by LBP reference and by station + invoice — no match.") +
+      step(3, "Exception Batch Report", r.proc, PROC_CLS[r.proc], "LBP reference " + esc(x.ref || "N/A") + " · remark “" + esc(x.remarks || "—") + "” · first uploaded in " + esc(x.firstFile || "") + ((x.remarksLog || []).length > 1 ? " · remark history: " + x.remarksLog.map((l) => esc((l.remarks || "—") + " (" + l.file + ")")).join(" → ") : "") + "<br>" + esc(r.procWhy)) +
+      step(4, "Bank evidence", r.pay, PAY_CLS[r.pay], esc(r.payWhy) + (r.payRef ? "<br>" + esc(r.payRef) : ""));
+    const kv = (a, b) => "<dt>" + a + "</dt><dd>" + b + "</dd>";
+    const fus = excFollows().filter((f) => (f.items || []).includes(x.id));
+    const isAdmin = S.isAdmin && !S.ro, canEdit = !S.ro;
+    const mdl = modal('<div class="mh"><h3>' + esc(stName(x.station)) + " · Invoice " + esc(x.inv || "N/A") + " · " + esc(x.date) + '</h3></div><div class="mb">' +
+      '<div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:10px">Processing ' + xchip(r.proc, PROC_CLS[r.proc]) + " Payment " + xchip(r.pay, PAY_CLS[r.pay]) + (r.balance > 0.004 ? ' <span class="chip neutral">' + esc(r.band) + " · " + r.age + " d</span>" : "") + (r.urgent ? ' <span class="chip critical">Needs immediate follow-up</span>' : "") + "</div>" +
+      '<div class="grid g3" style="margin-bottom:10px"><div class="card kpi"><div class="lb">Original amount</div><div class="v">' + P(x.discount) + '</div><div class="s">computed discount held</div></div><div class="card kpi good"><div class="lb">Already paid</div><div class="v">' + P(r.paid) + '</div><div class="s">' + esc(r.paidDate ? "on " + r.paidDate : "no payment proven yet") + '</div></div><div class="card kpi ' + (r.balance > 0.004 ? "bad" : "") + '"><div class="lb">Remaining balance</div><div class="v">' + (r.collectible ? P(r.balance) : "—") + '</div><div class="s">' + (r.collectible ? "still owed" : "not collectible") + "</div></div></div>" +
+      (r.alerts.length ? '<div class="banner err">' + esc(r.alerts.join(" · ")) + "</div>" : "") +
+      "<h4>Evidence trail</h4>" + steps +
+      '<h4>Exception report details</h4><dl class="kv">' + kv("Station", esc(x.name || "") + " · " + esc(x.station)) + kv("Plate number", esc(x.plate || "N/A")) + kv("Pump amount", P(x.pump)) + kv("Liters dispensed", x.liters == null ? "N/A" : N(x.liters, 3)) + kv("Computed discount", P(x.discount)) + kv("Amount paid (customer)", P(x.amountPaid)) + kv("Remaining subsidy", x.remaining == null ? "N/A" : P(x.remaining)) + kv("Transaction time", esc(x.time || "N/A")) + kv("Batch number", "N/A (not in report)") + kv("Reason", esc(x.remarks || "N/A")) + "</dl>" +
+      (canEdit ? '<h4>Manual actions</h4><div class="row" style="gap:8px;flex-wrap:wrap">' + (isAdmin ? '<button class="btn sm" id="exd-pay">Record payment…</button>' : "") + '<button class="btn sm" id="exd-proc">Set processing status…</button>' + ((x.manual || {}).pay && isAdmin ? '<button class="btn sm ghost" id="exd-unpay">Remove recorded payment</button>' : "") + ((x.manual || {}).proc ? '<button class="btn sm ghost" id="exd-unproc">Back to automatic processing status</button>' : "") + '<button class="btn sm" id="exd-fu">Add follow-up</button></div><div class="xs muted" style="margin-top:4px">Each needs a reason and is kept in the history. Automatic updates never overwrite a manual decision.' + (isAdmin ? "" : " Recording a payment is limited to System Administrators (it needs the bank credit).") + "</div>" : "") +
+      "<h4>Follow-ups</h4>" + (fus.length ? '<table class="t"><thead><tr><th>Date</th><th>Contact</th><th>Remarks / response</th><th>Next</th><th>Status</th></tr></thead><tbody>' + fus.map((f) => '<tr><td class="small">' + esc(f.date) + '</td><td class="small">' + esc(f.contact || "") + '</td><td class="small">' + esc([f.remarks, f.response].filter(Boolean).join(" — ")) + '</td><td class="small">' + esc(f.next || "") + "</td><td>" + esc(f.status) + "</td></tr>").join("") + "</tbody></table>" : '<div class="small muted">No follow-up recorded yet.</div>') +
+      '<h4>Status history</h4><table class="t"><thead><tr><th>When</th><th>Change</th><th>Source</th><th>By</th></tr></thead><tbody>' + (x.hist || []).slice().reverse().map((h) => '<tr><td class="xs" style="white-space:nowrap">' + esc(String(h.ts || "").slice(0, 16).replace("T", " ")) + '</td><td class="small">' + esc(h.change) + '</td><td class="small">' + esc(h.source || "") + '</td><td class="small">' + esc(h.by || "") + "</td></tr>").join("") + "</tbody></table>" +
+      '</div><div class="mf"><button class="btn" data-close>Close</button></div>', { wide: true });
+    const b = (id, fn) => { const e = $(id, mdl.el); if (e) e.addEventListener("click", () => { mdl.close(); fn(); }); };
+    b("#exd-fu", () => excFollowForm(null, [x.id], excRows()));
+    b("#exd-proc", () => {
+      const m2 = modal('<div class="mh"><h3>Set processing status</h3></div><div class="mb"><label class="small muted">Status</label><select id="ep-s" style="width:100%">' + PROC.filter((p) => p !== "For Review").map((p) => "<option" + (p === r.proc ? " selected" : "") + ">" + p + "</option>").join("") + '</select><label class="small muted" style="margin-top:8px;display:block">Reason / source (required)</label><textarea id="ep-r" placeholder="e.g. LandBank email of Dec 10 confirming validation"></textarea></div><div class="mf"><button class="btn" data-close>Cancel</button><button class="btn primary" id="ep-ok">Save</button></div>');
+      $("#ep-ok", m2.el).addEventListener("click", async () => {
+        const st = $("#ep-s", m2.el).value, why = $("#ep-r", m2.el).value.trim(); if (!why) return toast("Please enter a reason.", "err");
+        if (!(await excSave(x, { manual: Object.assign({}, x.manual, { proc: st, procReason: why, procBy: me, procTs: nowIso() }) }, { change: "Processing → " + st + " (manual)", source: why }))) return;
+        await audit("EXCEPTION_STATUS", stName(x.station) + " invoice " + (x.inv || x.ref) + ": processing set to " + st + " — " + why, x.id); m2.close(); toast("Saved.", "ok"); render();
+      });
+    });
+    b("#exd-unproc", async () => { const ok = await confirmBox("Back to automatic processing status?", "<p>The status will follow the exception reports and LandBank reports again.</p>", "Confirm", { reason: "Reason" }); if (!ok) return; const mm = Object.assign({}, x.manual); delete mm.proc; delete mm.procReason; delete mm.procBy; delete mm.procTs; if (await excSave(x, { manual: mm }, { change: "Processing back to automatic", source: ok.reason })) { await audit("EXCEPTION_STATUS", stName(x.station) + " invoice " + (x.inv || x.ref) + ": processing back to automatic — " + ok.reason, x.id); render(); } });
+    b("#exd-pay", () => {
+      const m2 = modal('<div class="mh"><h3>Record payment</h3></div><div class="mb"><p class="small muted">Only with reliable evidence: a bank credit you can point to, or a verified reimbursement record. Being validated is not payment.</p><label class="small muted">Payment</label><select id="pp-s" style="width:100%"><option>Fully Paid</option><option>Partially Paid</option></select><div class="grid g3" style="margin-top:8px"><div><label class="small muted">Amount paid</label><input type="number" step="0.01" id="pp-a" value="' + x.discount + '" style="width:100%"></div><div><label class="small muted">Date paid</label><input type="date" id="pp-d" value="' + todayIso() + '" style="width:100%"></div><div><label class="small muted">Bank credit reference</label><input type="text" id="pp-ref" placeholder="e.g. Credit Dec 4 09:15 ₱1,250.10" style="width:100%"></div></div><label class="small muted" style="margin-top:8px;display:block">Reason / evidence (required)</label><textarea id="pp-r"></textarea></div><div class="mf"><button class="btn" data-close>Cancel</button><button class="btn primary" id="pp-ok">Save</button></div>');
+      $("#pp-ok", m2.el).addEventListener("click", async () => {
+        const st = $("#pp-s", m2.el).value, amt = R.r2(+$("#pp-a", m2.el).value || 0), dt = $("#pp-d", m2.el).value, ref = $("#pp-ref", m2.el).value.trim(), why = $("#pp-r", m2.el).value.trim();
+        if (!ref || !why) return toast("Enter the bank credit reference and the reason.", "err");
+        if (!(amt > 0) || amt > x.discount + 0.004) return toast("Amount must be between ₱0.01 and " + P(x.discount) + ".", "err");
+        const pay = st === "Fully Paid" || cts(amt) === cts(x.discount) ? "Fully Paid" : "Partially Paid";
+        if (!(await excSave(x, { manual: Object.assign({}, x.manual, { pay, paidAmount: amt, paidDate: dt, paidRef: ref, payReason: why, payBy: me, payTs: nowIso() }) }, { change: "Payment → " + pay + " " + P(amt) + " (manual, " + ref + ")", source: why }))) return;
+        await audit("EXCEPTION_PAYMENT", stName(x.station) + " invoice " + (x.inv || x.ref) + ": " + pay + " " + P(amt) + " on " + dt + " (" + ref + ") — " + why, x.id); m2.close(); toast("Payment recorded.", "ok"); render();
+      });
+    });
+    b("#exd-unpay", async () => { const ok = await confirmBox("Remove the recorded payment?", "<p>Payment status will follow the bank statement again. The record stays in the history.</p>", "Remove", { reason: "Reason" }); if (!ok) return; const mm = Object.assign({}, x.manual); ["pay", "paidAmount", "paidDate", "paidRef", "payReason", "payBy", "payTs"].forEach((k) => delete mm[k]); if (await excSave(x, { manual: mm }, { change: "Recorded payment removed", source: ok.reason })) { await audit("EXCEPTION_PAYMENT", stName(x.station) + " invoice " + (x.inv || x.ref) + ": recorded payment removed — " + ok.reason, x.id); render(); } });
+  }
+  function excFollowForm(f, ids, all) {
+    const me = S.profile ? S.profile.full_name || S.profile.email : S.me.name;
+    const open = all.filter((r) => r.balance > 0.004 && (!S.filter.station || r.x.station === S.filter.station)).sort((a, b) => a.x.station.localeCompare(b.x.station) || a.x.date.localeCompare(b.x.date));
+    const chosen = new Set(ids);
+    const listRows = Array.from(new Map(open.concat(all.filter((r) => chosen.has(r.x.id))).map((r) => [r.x.id, r])).values());
+    const amt = () => R.r2(listRows.filter((r) => chosen.has(r.x.id)).reduce((a, r) => a + (r.collectible ? r.balance : 0), 0));
+    const v = f || { date: todayIso(), contact: "", remarks: "", response: "", next: "", person: me, status: "Follow-up sent" };
+    const m = modal('<div class="mh"><h3>' + (f ? "Update follow-up" : "Record follow-up") + '</h3></div><div class="mb">' +
+      '<div class="grid g3"><div><label class="small muted">Date of follow-up</label><input type="date" id="fu-d" value="' + esc(v.date) + '" style="width:100%"></div><div><label class="small muted">Status</label><select id="fu-s" style="width:100%">' + FU_STATUS.slice(1).map((s) => "<option" + (s === v.status ? " selected" : "") + ">" + s + "</option>").join("") + '</select></div><div><label class="small muted">Next follow-up</label><input type="date" id="fu-n" value="' + esc(v.next || "") + '" style="width:100%"></div></div>' +
+      '<div class="grid g2" style="margin-top:8px"><div><label class="small muted">LandBank contact / department</label><input type="text" id="fu-c" value="' + esc(v.contact || "") + '" style="width:100%"></div><div><label class="small muted">Person responsible</label><input type="text" id="fu-p" value="' + esc(v.person || "") + '" style="width:100%"></div></div>' +
+      '<label class="small muted" style="display:block;margin-top:8px">Follow-up remarks</label><textarea id="fu-r">' + esc(v.remarks || "") + '</textarea><label class="small muted" style="display:block;margin-top:8px">Latest response from LandBank</label><textarea id="fu-x">' + esc(v.response || "") + "</textarea>" +
+      '<div class="row" style="margin-top:10px;gap:8px"><b>Transactions covered</b> <span class="small muted" id="fu-amt"></span></div><div class="tbl-wrap" style="max-height:30vh;margin-top:4px"><table class="t"><tbody>' +
+      listRows.map((r) => '<tr><td><input type="checkbox" data-fux="' + esc(r.x.id) + '"' + (chosen.has(r.x.id) ? " checked" : "") + '></td><td class="small">' + esc(stName(r.x.station)) + '</td><td class="small">' + esc(r.x.date) + "</td><td>" + esc(r.x.inv || r.x.ref) + '</td><td class="n">' + P(r.balance) + '</td><td class="small">' + esc(r.fuStatus) + "</td></tr>").join("") +
+      '</tbody></table></div></div><div class="mf"><button class="btn" data-close>Cancel</button><button class="btn primary" id="fu-ok">Save</button></div>', { wide: true });
+    const upd = () => { $("#fu-amt", m.el).textContent = chosen.size + " selected · " + P(amt()); };
+    $$("[data-fux]", m.el).forEach((cb) => cb.addEventListener("change", () => { if (cb.checked) chosen.add(cb.dataset.fux); else chosen.delete(cb.dataset.fux); upd(); }));
+    upd();
+    $("#fu-ok", m.el).addEventListener("click", async () => {
+      if (!chosen.size) return toast("Select at least one transaction.", "err");
+      const doc = { kind: "followup", date: $("#fu-d", m.el).value, status: $("#fu-s", m.el).value, next: $("#fu-n", m.el).value, contact: $("#fu-c", m.el).value.trim(), person: $("#fu-p", m.el).value.trim(), remarks: $("#fu-r", m.el).value.trim(), response: $("#fu-x", m.el).value.trim(), items: Array.from(chosen), amount: amt(), by: me, ts: nowIso() };
+      if (!doc.date) return toast("Enter the follow-up date.", "err");
+      const id = f ? f.id : "fu_" + uid();
+      if (f) doc.prev = (f.prev || []).concat([{ date: f.date, status: f.status, response: f.response, remarks: f.remarks, next: f.next, by: f.by, ts: f.ts }]);
+      if (!(await put("exceptions", id, clean(doc)))) return;
+      const ex = excAll().find((x) => x.id === id); if (ex) Object.assign(ex, doc); else S.bank.exceptions.push(Object.assign({ id }, doc));
+      await audit("EXCEPTION_FOLLOWUP", (f ? "Updated" : "Recorded") + " LandBank follow-up " + doc.date + " (" + doc.status + ") for " + doc.items.length + " transaction(s), " + P(doc.amount) + (doc.contact ? " — " + doc.contact : ""), id);
+      m.close(); S.exc && S.exc.sel && S.exc.sel.clear(); toast("Follow-up saved.", "ok"); render();
+    });
+  }
+  async function excExport(rows) {
+    const H = ["Site", "Station code", "Transaction date", "Time", "Invoice", "LBP reference", "Batch number", "Plate", "Amount (computed discount)", "Reason / remark", "First uploaded in", "Report uploaded", "LandBank daily report", "LandBank report day", "Matched by", "Processing status", "Why", "Payment status", "Payment evidence", "Bank credit", "Date paid", "Paid amount", "Remaining balance", "Age (days)", "Aging", "Follow-up status", "Alerts"];
+    const data = rows.map((r) => [stName(r.x.station), r.x.station, r.x.date, r.x.time || "", r.x.inv || "N/A", r.x.ref || "N/A", "N/A", r.x.plate || "", r.x.discount, r.x.remarks || "", r.x.firstFile || "", String(r.x.firstSeen || "").slice(0, 10), r.m.lb ? r.m.lb.file : "Not found", r.m.lb ? r.m.lb.date : "", r.m.how, r.proc, r.procWhy, r.pay, r.payWhy, r.payRef, r.paidDate, r.paid, r.collectible ? r.balance : "", r.age, r.balance > 0.004 ? r.band : "", r.fuStatus, r.alerts.join("; ")]);
+    const wb = XLSX.utils.book_new();
+    const ws = XLSX.utils.aoa_to_sheet([H].concat(data)); ws["!cols"] = H.map((h, i) => ({ wch: i === 16 || i === 18 ? 50 : Math.max(10, Math.min(28, h.length + 2)) }));
+    XLSX.utils.book_append_sheet(wb, ws, "Exception monitoring");
+    const s = excSummary(rows);
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([["Figure", "Amount"], ["For Validation", s.forVal], ["Validated but Unpaid", s.validatedUnpaid], ["Actually Reimbursed", s.reimbursed], ["Total outstanding collectibles", s.outstanding], ["Partially reimbursed (balance)", s.partial], ["Overdue (over " + excOverdue() + " days)", s.overdue], ["Disapproved / rejected", s.disapproved], ["Unmatched (not in any LandBank report)", s.unmatched], ["Exception transactions", s.n], [], ["Filters", JSON.stringify({ station: S.filter.station || "all", from: S.exc.from, to: S.exc.to, processing: S.exc.proc, payment: S.exc.pay, search: S.exc.q })], ["Exported", nowIso()]]), "Summary");
+    const fus = excFollows();
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([["Date", "Status", "Transactions", "Amount", "LandBank contact", "Remarks", "Latest response", "Next follow-up", "Responsible", "Recorded by"]].concat(fus.map((f) => [f.date, f.status, (f.items || []).length, f.amount, f.contact, f.remarks, f.response, f.next, f.person, f.by]))), "Follow-ups");
+    await saveFile("LandBank_Exception_Monitoring_" + todayIso() + ".xlsx", new Blob([XLSX.write(wb, { type: "array", bookType: "xlsx" })]));
+    await audit("EXPORT", "Exported LandBank exception monitoring (" + rows.length + " transactions).");
+  }
+
   /* ======================= BANK STATEMENT (System Administrator) ======================= */
   const BK = { exact: ["Matched exactly", "good"], shortConfirmed: ["Short — on exception report", "good"], shortInferred: ["Short — held items inferred", "warn"], shortBatch: ["Short — matched by LandBank batch", "warn"], manual: ["Matched by you", "good"], check: ["Matched — check (same amount twice)", "warn"], release: ["Release of held items", "good"], review: ["Needs review", "critical"], unmatched: ["Not matched", "critical"], awaiting: ["Awaiting LandBank report", "neutral"], notSubsidy: ["Not a subsidy credit", "neutral"], ignored: ["Ignored by you", "neutral"] };
   const BK_GROUPS = [["", "All"], ["matched", "Matched"], ["short", "Short (held by LandBank)"], ["review", "Needs review"], ["unmatched", "Not matched"], ["awaiting", "Awaiting report"], ["other", "Not subsidy / ignored"]];
@@ -2027,7 +2467,7 @@
   }
   function bankResult() {
     const days = bankDays();
-    const res = window.Bank.match(S.bank.lines, days, [], S.bank.decisions);
+    const res = window.Bank.match(S.bank.lines, days, excForBank(), S.bank.decisions);
     res.days = days; res.dayBy = new Map(days.map((d) => [d.key, d]));
     res.posted = new Set(S.receipts.filter((r) => r.bankLine && !r.void).map((r) => r.bankLine));
     // days already recorded by hand in Receivables count as posted, so posting never pays a day twice
