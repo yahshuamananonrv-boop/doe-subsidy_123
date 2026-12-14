@@ -250,18 +250,50 @@
       toast("Linked site " + l.siteNumber + " ↔ LandBank station " + l.code + ". You can change this in Settings → Stations.");
     }
   }
+  /* ---------- duplicate uploads ----------
+     A transaction is a confirmed duplicate only when every identifying field is the same: report type, station, date, time,
+     invoice, subsidy amount, liters, sale value, product and POS / reference code (LandBank: LBP reference). The first copy is kept
+     (or the copy a manual match / note points at); later copies in other uploads are not counted. Nothing is deleted:
+     the uploaded rows stay stored exactly as received, so this is fully reversible. */
+  function txFingerprint(r) {
+    const c = (v) => (v == null || v === "" || isNaN(+v) ? "" : String(Math.round(+v * 100)));
+    return [r.side, r.station, r.date, r.time || "", r.inv || r.invoice || "", c(r.subsidy), r.liters == null ? "" : String(Math.round(+r.liters * 1000)), c(r.sale), String(r.product || "").toLowerCase(),
+      r.side === "site" ? String(r.pos == null ? "" : r.pos) + "/" + String(r.refCode == null ? "" : r.refCode) : String(r.lbRef || "")].join("|");
+  }
+  /** Same report contents (same rows in the same order), whatever the file name or the file's bytes. */
+  function contentKey(f) {
+    if (f._ck && f._ckN === (f.rows || []).length) return f._ck;
+    const str = (f.headers || []).join("\t") + "\n" + (f.rows || []).map((r) => JSON.stringify(r.c)).join("\n");
+    let h1 = 0x811c9dc5, h2 = 0x1000193; for (let i = 0; i < str.length; i++) { const c = str.charCodeAt(i); h1 = Math.imul(h1 ^ c, 16777619); h2 = Math.imul(h2 ^ c, 2246822519); }
+    f._ckN = (f.rows || []).length; f._ck = (h1 >>> 0).toString(36) + (h2 >>> 0).toString(36) + "_" + f._ckN;
+    return f._ck;
+  }
+  const activeFiles = () => S.files.filter((f) => !f.excluded);
   function recompute() {
     const settings = effSettings();
     const site = [], lb = [], cov = { site: {}, lb: {} };
+    const perFile = [];
     for (const f of S.files) {
+      f._dup = null;
+      if (f.excluded) { f._norm = null; f._missing = []; continue; }
       const map = S.mappings[mapKey(f)];
       f._missing = map ? R.missingRequired(map, f.side) : ["(no column mapping yet)"];
       if (f._missing.length || f.incomplete) { f._norm = null; continue; }
-      const n = R.normalizeFile(f, map, settings);
-      const c = R.fileCoverage(f, n.records);
+      perFile.push([f, R.normalizeFile(f, map, settings)]);
+    }
+    // confirmed duplicates across different uploads: keep one copy
+    const refd = new Set(); for (const m of S.ov.matches.concat(S.ov.unmatches)) { refd.add(m.siteKey); refd.add(m.lbKey); } for (const n of S.ov.notes.concat(S.ov.resolved)) String(n.itemId || "").split("|").forEach((k) => refd.add(k));
+    const first = new Map();
+    for (const [f, n] of perFile) for (const r of n.records) { const fp = txFingerprint(r); const o = first.get(fp); if (!o || (o.fileId !== r.fileId && refd.has(r.key) && !refd.has(o.key))) first.set(fp, r); }
+    S._fp = new Set(first.keys());
+    for (const [f, n] of perFile) {
+      const kept = [], dropped = [];
+      for (const r of n.records) { const k = first.get(txFingerprint(r)); if (k && k !== r && k.fileId !== r.fileId) dropped.push({ row: r.rowNo, keptIn: k.fileId, keptRow: k.rowNo, subsidy: r.subsidy }); else kept.push(r); }
+      if (dropped.length) f._dup = { count: dropped.length, subsidy: R.r2(dropped.reduce((a, d) => a + d.subsidy, 0)), files: Array.from(new Set(dropped.map((d) => d.keptIn))), rows: dropped };
+      const c = R.fileCoverage(f, kept.length ? kept : n.records);
       const sts = Array.from(new Set(n.records.map((r) => r.station)));
-      f._norm = { seen: n.seen, count: n.records.length, issues: n.issues, excluded: n.excluded, stations: sts, cov: c, subsidy: R.r2(n.records.reduce((a, r) => a + r.subsidy, 0)) };
-      (f.side === "site" ? site : lb).push(...n.records);
+      f._norm = { seen: n.seen, count: kept.length, issues: n.issues, excluded: n.excluded, stations: sts, cov: c, subsidy: R.r2(kept.reduce((a, r) => a + r.subsidy, 0)) };
+      (f.side === "site" ? site : lb).push(...kept);
       if (c) for (const s of sts) (cov[f.side][s] = cov[f.side][s] || []).push(c);
     }
     S.site = site; S.lb = lb; S.cov = cov;
@@ -512,7 +544,7 @@
       '<div class="grid g2 gap16">' +
       ["site", "lb"].map((side) => '<div class="drop" data-side="' + side + '" tabindex="0" role="button">' + ic("cloud").replace("<svg", '<svg class="ic"') + "<h3>" + (side === "site" ? "DOE Subsidy Site Report" : "LandBank Report") + "</h3><p>Drag & drop or click · Excel (.xlsx/.xls) or CSV · several days at once" + (side === "lb" ? "<br>Password-protected files are decrypted in your browser" : "") + '</p><input type="file" multiple accept=".xlsx,.xls,.csv,.xlsm" class="hidden"></div>').join("") +
       "</div>" +
-      zeroBanner() +
+      zeroBanner() + dupFilesBanner() +
       (S.staged.length ? stagedHtml() : "") +
       '<div class="card gap16"><div class="hd"><h3>Uploaded reports</h3><span class="sub">' + S.files.length + ' files · originals are kept unchanged</span><span class="grow"></span><button class="btn sm" id="run-btn"' + (S.files.length ? "" : " disabled") + ">Run reconciliation</button></div><div class=\"bd flush\" id=\"files-tbl\">" + filesTable() + '</div><div id="run-progress" class="bd hidden"></div></div>' +
       '<div class="card"><div class="hd"><h3>Sample data</h3><span class="sub">fictional DEMO STATION · 2 business days · every discrepancy type</span></div><div class="bd row"><button class="btn" id="demo-btn">Load sample data (demo mode)</button><button class="btn" id="sample-dl">' + ic("dl") + 'Download sample files (.zip)</button><span class="small muted">Demo mode runs in memory and does not touch your saved data.</span></div></div>';
@@ -536,7 +568,7 @@
   const zeroKey = () => "doeRecon.zeroHidden." + ((S.me && S.me.id) || "local");
   const zeroHidden = () => new Set(lsGet(zeroKey(), []));
   function zeroBanner() {
-    const hidden = zeroHidden(), zero = S.files.filter((f) => f.side === "site" && f._norm && f._norm.count === 0 && !hidden.has(f.id));
+    const hidden = zeroHidden(), zero = S.files.filter((f) => f.side === "site" && f._norm && f._norm.count === 0 && !f._dup && !hidden.has(f.id));
     if (!zero.length) return "";
     return '<div class="banner err fx"><span><b>' + zero.length + " Site Report file(s) have 0 DOE subsidy rows:</b> " + esc(zero.map((f) => f.name).join(", ")) + ". None of their rows match the DOE filter (MOP Name: " + esc((S.settings.siteFilters.mop || []).join(", ") || "any") + "; Reference Code: " + esc((S.settings.siteFilters.refCode || []).join(", ") || "any") + "). No need to re-upload — fix the filter and the files update automatically.</span><span class=\"spacer\"></span><button class=\"btn sm\" data-fixmap=\"" + esc(mapKey(zero[0])) + "\">Fix filter</button><button class=\"btn sm ghost\" id=\"zero-hide\" title=\"Hide this warning for these files. It comes back if another file has 0 DOE rows.\">Hide</button></div>";
   }
@@ -545,13 +577,55 @@
     return '<div class="tbl-wrap"><table class="t"><thead><tr><th>Report</th><th>File</th><th>Station</th><th>Coverage</th><th class="n">Rows</th><th class="n">DOE rows used</th><th class="n">Subsidy</th><th>Status</th><th>Uploaded</th><th></th></tr></thead><tbody>' +
       S.files.map((f) => {
         const n = f._norm;
-        const status = f.incomplete ? '<span class="chip critical">Incomplete in storage</span>' : f._missing && f._missing.length ? '<span class="chip critical">' + ic("x") + "Missing: " + esc(f._missing.join(", ")) + "</span>" : n && n.count === 0 ? '<span class="chip critical" title="No rows were counted. Open Data Mapping to check the DOE filter.">' + ic("x") + (f.side === "site" ? "0 DOE rows – check filter" : "No usable rows") + "</span>" : n && n.issues.length ? '<span class="chip warn">' + ic("warn") + n.issues.length + " row issue(s)</span>" : '<span class="chip good">' + ic("check") + "Ready</span>";
+        const dupOf = f.excluded ? S.files.find((x) => x.id === f.excluded.dupOf) : null;
+        if (f.excluded) return '<tr style="opacity:.7"><td><span class="chip neutral">' + (f.side === "site" ? "Site Report" : "LandBank") + '</span></td><td><div style="font-weight:500;text-decoration:line-through">' + esc(f.name) + '</div><div class="xs muted">uploaded ' + esc(fmtTs(f.uploadedAt)) + (f.userName ? " by " + esc(f.userName) : "") + '</div></td><td colspan="5" class="small"><span class="chip warn">Duplicate upload — not counted</span> Same transactions as ' + esc(dupOf ? dupOf.name + " (uploaded " + fmtTs(dupOf.uploadedAt) + (dupOf.userName ? " by " + dupOf.userName : "") + ")" : f.excluded.dupOfName || "another upload") + '. Excluded ' + esc(fmtTs(f.excluded.ts)) + (f.excluded.by ? " by " + esc(f.excluded.by) : "") + (f.excluded.reason ? " — " + esc(f.excluded.reason) : "") + '. The rows are kept unchanged.</td><td></td><td class="small">' + esc(fmtTs(f.uploadedAt)) + "</td><td>" + (canChange() ? '<button class="btn sm ghost" data-dupres="' + esc(f.id) + '">Restore</button>' : "") + "</td></tr>";
+        const status = f.incomplete ? '<span class="chip critical">Incomplete in storage</span>' : f._missing && f._missing.length ? '<span class="chip critical">' + ic("x") + "Missing: " + esc(f._missing.join(", ")) + "</span>" : f._dup && n && n.count === 0 ? '<span class="chip warn">All ' + N(f._dup.count) + " transactions already in " + esc(f._dup.files.map((id) => (S.files.find((x) => x.id === id) || {}).name || id).join(", ")) + "</span>" : n && n.count === 0 ? '<span class="chip critical" title="No rows were counted. Open Data Mapping to check the DOE filter.">' + ic("x") + (f.side === "site" ? "0 DOE rows – check filter" : "No usable rows") + "</span>" : n && n.issues.length ? '<span class="chip warn">' + ic("warn") + n.issues.length + " row issue(s)</span>" : '<span class="chip good">' + ic("check") + "Ready</span>";
+        const dupChip = f._dup && n && n.count > 0 ? '<div class="xs" style="margin-top:3px;color:var(--warn-ink, #8a5a00)">' + N(f._dup.count) + " repeated transaction(s) not counted (" + P(f._dup.subsidy) + ") — already in " + esc(f._dup.files.map((id) => (S.files.find((x) => x.id === id) || {}).name || id).join(", ")) + "</div>" : "";
         const cov = n && n.cov ? (f.side === "site" ? R.msToDT(n.cov.start).slice(0, 16) + " → " + R.msToDT(n.cov.end).slice(0, 16) : R.msToDate(n.cov.start) + (R.msToDate(n.cov.end) !== R.msToDate(n.cov.start) ? " → " + R.msToDate(n.cov.end) : "")) : "—";
         return '<tr><td><span class="chip ' + (f.side === "site" ? "info" : "serious") + '" style="' + (f.side === "lb" ? "background:#fdeee7" : "") + '">' + (f.side === "site" ? "Site Report" : "LandBank") + "</span>" + (f.encrypted ? ' <span class="tag" title="Password-protected original">' + ic("lock").replace("<svg", '<svg style="width:10px;height:10px;vertical-align:-1px"') + " encrypted</span>" : "") +
-          '</td><td><div style="font-weight:500">' + esc(f.name) + '</div><div class="xs muted">' + esc(f.sheet) + " · header row " + f.headerRow + '</div></td><td class="small">' + esc(n ? n.stations.map(stationLabel).join(", ") : "—") + '</td><td class="small">' + cov + '</td><td class="n">' + N(f.rowCount) + '</td><td class="n">' + (n ? N(n.count) : "—") + '</td><td class="n">' + (n ? P(n.subsidy) : "—") + "</td><td>" + status + '</td><td class="small">' + fmtTs(f.uploadedAt) + '<div class="xs muted">' + esc(who(f)) + '</div></td><td class="row" style="flex-wrap:nowrap"><button class="btn sm" data-prev="' + f.id + '">Preview</button><button class="btn sm danger" data-rm="' + f.id + '">Remove</button></td></tr>';
+          '</td><td><div style="font-weight:500">' + esc(f.name) + '</div><div class="xs muted">' + esc(f.sheet) + " · header row " + f.headerRow + '</div></td><td class="small">' + esc(n ? n.stations.map(stationLabel).join(", ") : "—") + '</td><td class="small">' + cov + '</td><td class="n">' + N(f.rowCount) + '</td><td class="n">' + (n ? N(n.count) : "—") + '</td><td class="n">' + (n ? P(n.subsidy) : "—") + "</td><td>" + status + dupChip + '</td><td class="small">' + fmtTs(f.uploadedAt) + '<div class="xs muted">' + esc(who(f)) + '</div></td><td class="row" style="flex-wrap:nowrap"><button class="btn sm" data-prev="' + f.id + '">Preview</button><button class="btn sm danger" data-rm="' + f.id + '">Remove</button></td></tr>';
       }).join("") + "</tbody></table></div>";
   }
+  /** Pairs of uploads with identical contents (re-exports or the same report uploaded twice). */
+  function dupFilePairs() {
+    const by = new Map(), out = [];
+    for (const f of S.files) { if (f.excluded || f.incomplete) continue; const k = f.side + "|" + contentKey(f); if (by.has(k)) out.push([by.get(k), f]); else by.set(k, f); }
+    return out;
+  }
+  function dupFilesBanner() {
+    const pairs = dupFilePairs().filter(([a]) => !S.filter.station || (a._norm && a._norm.stations.includes(S.filter.station)) || fileStation(a) === S.filter.station);
+    if (!pairs.length) return "";
+    return '<div class="banner demo gap16"><div style="flex:1"><b>' + pairs.length + " report(s) were uploaded twice</b> with exactly the same transactions (different file, same rows). The second copy is already not counted; mark it as a duplicate to tidy the list. Nothing is deleted and it can be restored." +
+      '<table class="t" style="margin-top:8px;background:#fff"><thead><tr><th>Kept (first upload)</th><th>Duplicate copy</th><th class="n">Rows</th><th></th></tr></thead><tbody>' +
+      pairs.map(([a, b]) => '<tr><td class="small">' + esc(a.name) + '<div class="xs muted">' + esc(fmtTs(a.uploadedAt)) + (a.userName ? " · " + esc(a.userName) : "") + '</div></td><td class="small">' + esc(b.name) + '<div class="xs muted">' + esc(fmtTs(b.uploadedAt)) + (b.userName ? " · " + esc(b.userName) : "") + '</div></td><td class="n">' + N(b.rowCount) + "</td><td>" + (canChange() ? '<button class="btn sm" data-dupx="' + esc(b.id) + '" data-dupof="' + esc(a.id) + '">Mark as duplicate</button>' : "") + "</td></tr>").join("") + "</tbody></table></div></div>";
+  }
+  async function excludeDupFile(id, dupOfId) {
+    const f = S.files.find((x) => x.id === id), o = S.files.find((x) => x.id === dupOfId); if (!f || !o) return;
+    if (contentKey(f) !== contentKey(o)) return toast("These two uploads are not identical — nothing was changed. Review them in Reconciliation instead.", "err");
+    const ok = await confirmBox("Mark " + f.name + " as a duplicate?", "<p>Its " + N(f.rowCount) + " rows are identical to <b>" + esc(o.name) + "</b> (uploaded " + esc(fmtTs(o.uploadedAt)) + (o.userName ? " by " + esc(o.userName) : "") + "), which stays as the counted copy.</p><p>The duplicate is <b>not deleted</b>: its rows stay stored unchanged and it can be restored at any time. This is recorded in the activity log.</p>", "Mark as duplicate", { reason: "Reason" });
+    if (!ok) return;
+    const me = (S.profile && (S.profile.full_name || S.profile.email)) || S.me.name || "";
+    const excluded = { dupOf: o.id, dupOfName: o.name, by: me, ts: nowIso(), reason: ok.reason || "Same report uploaded twice", rows: f.rowCount };
+    const meta = Object.assign({}, f); ["rows", "incomplete", "_norm", "_missing", "_dup", "_ck", "_ckN", "_stDup", "id", "_site"].forEach((k) => delete meta[k]); meta.excluded = excluded;
+    if (!(await put("files", f.id, clean(meta)))) return;
+    f.excluded = excluded; S._mon = null;
+    await audit("DUPLICATE_EXCLUDE", "Marked " + (f.side === "site" ? "Site Report" : "LandBank Report") + " " + f.name + " (uploaded " + fmtTs(f.uploadedAt) + (f.userName ? " by " + f.userName : "") + ", " + f.rowCount + " rows) as a duplicate of " + o.name + " (uploaded " + fmtTs(o.uploadedAt) + "). All rows identical; not counted. Rows kept unchanged. Reason: " + excluded.reason, f.id);
+    recompute(); render(); toast("Marked as duplicate. Reconciliation updated.", "ok");
+  }
+  async function restoreDupFile(id) {
+    const f = S.files.find((x) => x.id === id); if (!f || !f.excluded) return;
+    const ok = await confirmBox("Restore " + f.name + "?", "<p>It will be part of the reconciliation again. Transactions that are exact copies of another upload are still counted only once.</p>", "Restore", { reason: "Reason" });
+    if (!ok) return;
+    const meta = Object.assign({}, f); ["rows", "incomplete", "_norm", "_missing", "_dup", "_ck", "_ckN", "_stDup", "id", "_site", "excluded"].forEach((k) => delete meta[k]);
+    meta.restored = { from: f.excluded, by: (S.profile && (S.profile.full_name || S.profile.email)) || S.me.name || "", ts: nowIso(), reason: ok.reason || "" };
+    if (!(await put("files", f.id, clean(meta)))) return;
+    delete f.excluded; f.restored = meta.restored; S._mon = null;
+    await audit("DUPLICATE_RESTORE", "Restored " + f.name + " (previously marked as a duplicate). Reason: " + (ok.reason || ""), f.id);
+    recompute(); render(); toast("Restored. Reconciliation updated.", "ok");
+  }
   function bindFilesTable(el) {
+    $$("[data-dupx]", el).forEach((b) => b.addEventListener("click", () => excludeDupFile(b.dataset.dupx, b.dataset.dupof)));
+    $$("[data-dupres]", el).forEach((b) => b.addEventListener("click", () => restoreDupFile(b.dataset.dupres)));
     $$("[data-prev]", el).forEach((b) => b.addEventListener("click", () => previewFile(S.files.find((f) => f.id === b.dataset.prev))));
     $$("[data-rm]", el).forEach((b) => b.addEventListener("click", () => removeFile(b.dataset.rm)));
   }
@@ -642,6 +716,9 @@
     } else wb = XLSX.read(bytes, { type: "array" });
     const p = R.parseWorkbook(wb, XLSX);
     if (!p) throw new Error("Could not find a header row with recognizable columns (e.g. Date, Invoice, Amount). Check that this is a Site Report or LandBank report.");
+    const ck = contentKey({ headers: p.headers, rows: p.rows });
+    const same = S.files.find((f) => !f.excluded && contentKey(f) === ck) || S.staged.find((f) => contentKey(f) === ck);
+    if (same) throw new Error("This report was already " + (same.uploadedAt ? "uploaded on " + fmtTs(same.uploadedAt) + (same.userName ? " by " + same.userName : "") + " as " + same.name : "added to this batch as " + same.name) + " — same transactions, row for row (only the file itself differs). Not saved again, so nothing is counted twice.");
     let side = sideHint, note = "";
     if (p.side !== sideHint) { side = p.side; note = "Looks like a " + (p.side === "site" ? "Site Report" : "LandBank report") + " — filed under that report type."; }
     return { id: uid(), name: file.name, side, hash, size: bytes.length, encrypted, sheet: p.sheet, headerRow: p.headerRow, headers: p.headers, meta: p.meta, rows: p.rows, rowCount: p.rows.length, note };
@@ -660,12 +737,25 @@
     }
     if (S.view === "upload") render();
   }
+  /** Transactions of a staged file that are already uploaded (exact duplicates). */
+  function stagedDupInfo(f) {
+    try {
+      const map = S.mappings[mapKey(f)] || R.autoMap(f.headers, f.meta, f.side);
+      if (R.missingRequired(map, f.side).length || !S._fp) return null;
+      const n = R.normalizeFile(f, map, effSettings());
+      const earlier = new Set(); for (const g of S.staged) { if (g === f) break; const mg = S.mappings[mapKey(g)] || R.autoMap(g.headers, g.meta, g.side); if (!R.missingRequired(mg, g.side).length) for (const r of R.normalizeFile(g, mg, effSettings()).records) earlier.add(txFingerprint(r)); }
+      const dup = n.records.filter((r) => { const fp = txFingerprint(r); return S._fp.has(fp) || earlier.has(fp); }).length;
+      return { total: n.records.length, dup };
+    } catch (e) { return null; }
+  }
   function stagedHtml() {
     return '<div class="card gap16" style="border-color:#c3d8f3"><div class="hd"><h3>Ready to process — review before saving</h3><span class="sub">' + S.staged.length + ' file(s)</span><span class="grow"></span><button class="btn" id="stg-clear">Discard</button><button class="btn primary" id="stg-go">Save & reconcile</button></div><div class="bd flush"><table class="t"><thead><tr><th>Report</th><th>File</th><th>Detected header</th><th class="n">Rows</th><th>Required fields</th><th>Report info</th>' + (S.store.mode === "cloud" ? "<th>Branch</th>" : "") + '<th></th></tr></thead><tbody>' +
       S.staged.map((f) => {
         const map = S.mappings[mapKey(f)] || R.autoMap(f.headers, f.meta, f.side);
         const miss = R.missingRequired(map, f.side);
-        return '<tr><td><select data-side="' + f.id + '"><option value="site"' + (f.side === "site" ? " selected" : "") + '>Site Report</option><option value="lb"' + (f.side === "lb" ? " selected" : "") + ">LandBank</option></select></td><td>" + esc(f.name) + (f.encrypted ? ' <span class="tag">decrypted</span>' : "") + '</td><td class="small">Sheet "' + esc(f.sheet) + '", row ' + f.headerRow + ' · ' + f.headers.length + ' columns</td><td class="n">' + N(f.rowCount) + "</td><td>" + (miss.length ? '<span class="chip critical">Missing: ' + esc(miss.join(", ")) + "</span>" : '<span class="chip good">' + ic("check") + "All found</span>") + '</td><td class="small muted">' + esc(Object.entries(f.meta || {}).filter(([k]) => /site|period|start|end/i.test(k)).map(([k, v]) => k + ": " + v).join(" · ")) + '</td>' + (S.store.mode === "cloud" ? "<td>" + stagedBranch(f) + "</td>" : "") + '<td class="row" style="flex-wrap:nowrap"><button class="btn sm" data-sprev="' + f.id + '">Preview</button><button class="btn sm ghost" data-sdel="' + f.id + '">' + ic("x") + "</button></td></tr>";
+        const di = stagedDupInfo(f); f._stDup = di;
+        const dupNote = di && di.dup ? '<div class="small" style="color:' + (di.dup === di.total ? "var(--critical-ink)" : "var(--warn-ink, #8a5a00)") + '">' + (di.dup === di.total ? "All " + N(di.total) + " transactions are already uploaded — this file will not be saved." : N(di.dup) + " of " + N(di.total) + " transactions are already uploaded and will not be counted again; " + N(di.total - di.dup) + " new.") + "</div>" : "";
+        return '<tr><td><select data-side="' + f.id + '"><option value="site"' + (f.side === "site" ? " selected" : "") + '>Site Report</option><option value="lb"' + (f.side === "lb" ? " selected" : "") + ">LandBank</option></select></td><td>" + esc(f.name) + (f.encrypted ? ' <span class="tag">decrypted</span>' : "") + dupNote + '</td><td class="small">Sheet "' + esc(f.sheet) + '", row ' + f.headerRow + ' · ' + f.headers.length + ' columns</td><td class="n">' + N(f.rowCount) + "</td><td>" + (miss.length ? '<span class="chip critical">Missing: ' + esc(miss.join(", ")) + "</span>" : '<span class="chip good">' + ic("check") + "All found</span>") + '</td><td class="small muted">' + esc(Object.entries(f.meta || {}).filter(([k]) => /site|period|start|end/i.test(k)).map(([k, v]) => k + ": " + v).join(" · ")) + '</td>' + (S.store.mode === "cloud" ? "<td>" + stagedBranch(f) + "</td>" : "") + '<td class="row" style="flex-wrap:nowrap"><button class="btn sm" data-sprev="' + f.id + '">Preview</button><button class="btn sm ghost" data-sdel="' + f.id + '">' + ic("x") + "</button></td></tr>";
       }).join("") + "</tbody></table></div></div>";
   }
   /** Branch a staged file will be saved under: Site Focals always their own; others the station read from the
@@ -701,6 +791,13 @@
     const show = () => { if (!prog) return; prog.classList.remove("hidden"); prog.innerHTML = '<div class="progress" style="margin-bottom:10px"><div style="width:' + Math.round((k / steps.length) * 100) + '%"></div></div><div class="steps">' + steps.map((s, i) => '<div class="step ' + (i < k ? "done" : i === k ? "run" : "") + '"><span class="b">' + (i < k ? "✓" : i + 1) + "</span>" + esc(s) + "</div>").join("") + "</div>"; };
     show();
     for (const f of list) {
+      const di = stagedDupInfo(f);
+      if (di && di.total && di.dup === di.total) {
+        toast(f.name + ": all " + di.total + " transactions were already uploaded. The file was not saved.", "warn");
+        await audit("UPLOAD_DUPLICATE_BLOCKED", "Not saved: " + f.name + " — all " + di.total + " transactions are already uploaded (exact duplicates).", f.id);
+        S.staged = S.staged.filter((x) => x.id !== f.id); k++; show(); continue;
+      }
+      if (di && di.dup) toast(f.name + ": " + di.dup + " transaction(s) were already uploaded and will not be counted again; " + (di.total - di.dup) + " new.", "warn");
       if (S.store.mode === "cloud") {
         const stn = fileStation(f);
         if (isFocal() && stn && stn !== S.profile.site) {
@@ -722,7 +819,8 @@
       if (!ok) { toast("Upload of " + f.name + " was not saved.", "err"); break; }
       S.files.push(Object.assign({ id: f.id, rows: f.rows }, meta));
       S.staged = S.staged.filter((x) => x.id !== f.id);
-      await audit("FILE_UPLOAD", "Uploaded " + (f.side === "site" ? "Site Report" : "LandBank Report") + " " + f.name + " — " + f.rowCount + " rows, sheet \"" + f.sheet + "\"" + (f.encrypted ? ", password-protected original" : "") + ". SHA-256 " + f.hash.slice(0, 16) + "…", f.id);
+      try { const mp = S.mappings[mapKey(f)]; if (mp && S._fp) for (const r of R.normalizeFile(f, mp, effSettings()).records) S._fp.add(txFingerprint(r)); } catch (e) { /* recomputed below */ }
+      await audit("FILE_UPLOAD", "Uploaded " + (f.side === "site" ? "Site Report" : "LandBank Report") + " " + f.name + " — " + f.rowCount + " rows, sheet \"" + f.sheet + "\"" + (f.encrypted ? ", password-protected original" : "") + ". SHA-256 " + f.hash.slice(0, 16) + "…" + (di && di.dup ? " " + di.dup + " of " + di.total + " transactions were already uploaded and are not counted again." : ""), f.id);
       k++; show(); await tick();
     }
     await autoLinkStations(); await retagFiles(); k++; show(); await tick();
@@ -1789,6 +1887,7 @@
     for (const [side, recs] of [["site", S.site], ["lb", S.lb]]) for (const r of recs) { if (!r.fileId || !r.station || !r.date) continue; let s = days.get(r.fileId); if (!s) days.set(r.fileId, (s = new Set())); s.add(r.station + "|" + r.date); }
     const verified = new Set(cfg.verified || []);
     for (const f of S.files) {
+      if (f.excluded) continue;
       const recDays = days.get(f.id), fds = monFileDates(f.name || ""), fd = fds.length === 1 ? fds[0] : "", keys = [];
       let pending = "";
       if (recDays && recDays.size) {
