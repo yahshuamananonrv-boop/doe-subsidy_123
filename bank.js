@@ -182,7 +182,7 @@
           const lag = lagDays(date, bdate); if (lag < 1 || lag > opts.maxLag) continue;
           const open = ds.filter((d) => !paid.has(d.key)); if (!open.length) continue;
           const a = assign(g, open); if (!a.n) continue;
-          const ok = (a.exact >= 1 && a.n >= Math.min(2, g.length)) || (a.n === g.length && a.pairs.every((p) => p.diff <= cents(p.d.amount) * 0.1));
+          const ok = a.exact >= 1 || (a.n === g.length && a.pairs.every((p) => p.diff <= cents(p.d.amount) * 0.1));
           if (!ok) continue;
           const sc = [a.n, a.exact, -a.short, -lag];
           const better = !best || sc.some((v, i) => sc.slice(0, i).every((w, j) => w === best.sc[j]) && v > best.sc[i]);
