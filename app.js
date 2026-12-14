@@ -544,7 +544,7 @@
       '<div class="grid g2 gap16">' +
       ["site", "lb"].map((side) => '<div class="drop" data-side="' + side + '" tabindex="0" role="button">' + ic("cloud").replace("<svg", '<svg class="ic"') + "<h3>" + (side === "site" ? "DOE Subsidy Site Report" : "LandBank Report") + "</h3><p>Drag & drop or click · Excel (.xlsx/.xls) or CSV · several days at once" + (side === "lb" ? "<br>Password-protected files are decrypted in your browser" : "") + '</p><input type="file" multiple accept=".xlsx,.xls,.csv,.xlsm" class="hidden"></div>').join("") +
       "</div>" +
-      zeroBanner() + dupFilesBanner() +
+      zeroBanner() +
       (S.staged.length ? stagedHtml() : "") +
       '<div class="card gap16"><div class="hd"><h3>Uploaded reports</h3><span class="sub">' + S.files.length + ' files · originals are kept unchanged</span><span class="grow"></span><button class="btn sm" id="run-btn"' + (S.files.length ? "" : " disabled") + ">Run reconciliation</button></div><div class=\"bd flush\" id=\"files-tbl\">" + filesTable() + '</div><div id="run-progress" class="bd hidden"></div></div>' +
       '<div class="card"><div class="hd"><h3>Sample data</h3><span class="sub">fictional DEMO STATION · 2 business days · every discrepancy type</span></div><div class="bd row"><button class="btn" id="demo-btn">Load sample data (demo mode)</button><button class="btn" id="sample-dl">' + ic("dl") + 'Download sample files (.zip)</button><span class="small muted">Demo mode runs in memory and does not touch your saved data.</span></div></div>';
