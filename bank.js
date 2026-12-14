@@ -227,8 +227,10 @@
         out.set(c.l.id, { line: c.l, status: alts ? "check" : c.tier === 0 ? "exact" : c.tier === 1 ? "shortConfirmed" : "shortInferred", key: c.d.key, short: c.diff / 100, held: c.e.held, heldSource: c.e.source, alternatives: alts, lag: c.lag });
       }
     }
-    // 3) release of held items: a credit equal to held exception items of one station (1–4 items)
-    const heldOpen = (exceptions || []).map((e) => Object.assign({}, e));
+    // 3) release of held items: a credit equal to held exception items of one station (up to 3 items, all of them, whole days in a row, or items in a row)
+    // only items that were really held back: not those of a report day the bank paid in full
+    const paidFull = new Set(); for (const v of out.values()) if (v && v.key && v.status === "exact") paidFull.add(v.key);
+    const heldOpen = (exceptions || []).filter((e) => !paidFull.has(e.station + "|" + e.date)).map((e) => Object.assign({}, e));
     for (const l of credits) {
       if (out.has(l.id) || !isSubsidyCredit(l) || batchNote.has(l.id)) continue; // a batch credit for another station's day is not a release
       const t = cents(l.credit);
@@ -237,10 +239,16 @@
       for (const s in byStation) {
         const xs = byStation[s].map((e) => ({ invoice: e.inv, ref: e.ref, amount: e.discount, time: e.time, plate: e.plate, exceptionId: e.id, date: e.date }));
         const all = xs.reduce((a, x) => a + cents(x.amount), 0);
-        const sub = all === t ? xs : (xs.length <= 60 ? heldSubset(xs, t) : null);
-        if (sub) { hit = { station: s, items: sub }; break; }
+        let sub = all === t ? xs : (xs.length <= 60 ? heldSubset(xs, t) : null), kind = sub ? (sub.length === xs.length ? "all" : "items") : "";
+        if (!sub) { // LandBank often pays back many held items at once: every held item of a run of whole days, or a run of items, oldest first
+          xs.sort((a, b) => (a.date || "").localeCompare(b.date || "") || String(a.time || "").localeCompare(String(b.time || "")));
+          const days = []; for (const x of xs) { const g = days[days.length - 1]; if (g && g.date === x.date) { g.items.push(x); g.c += cents(x.amount); } else days.push({ date: x.date, items: [x], c: cents(x.amount) }); }
+          for (let i = 0; i < days.length && !sub; i++) { let c = 0; for (let j = i; j < days.length; j++) { c += days[j].c; if (c === t) { sub = [].concat(...days.slice(i, j + 1).map((g) => g.items)); kind = "days"; break; } if (c > t) break; } }
+          for (let i = 0; i < xs.length && !sub; i++) { let c = 0; for (let j = i; j < xs.length; j++) { c += cents(xs[j].amount); if (c === t && j > i) { sub = xs.slice(i, j + 1); kind = "run"; break; } if (c > t) break; } }
+        }
+        if (sub) { hit = { station: s, items: sub, kind }; break; }
       }
-      if (hit) { for (const it of hit.items) { const e = heldOpen.find((x) => x.id === it.exceptionId); if (e) e._released = l.id; } out.set(l.id, { line: l, status: "release", station: hit.station, held: hit.items, heldSource: "exception", alternatives: 0, short: 0 }); }
+      if (hit) { for (const it of hit.items) { const e = heldOpen.find((x) => x.id === it.exceptionId); if (e) e._released = l.id; } out.set(l.id, { line: l, status: "release", station: hit.station, held: hit.items, heldSource: "exception", releaseKind: hit.kind, alternatives: 0, short: 0 }); }
     }
     // 4) suggestions for what is left: one report day per credit, smallest shortfall (by share of the report) first
     const sug = [];
