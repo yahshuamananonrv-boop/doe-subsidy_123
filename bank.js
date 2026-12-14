@@ -230,7 +230,7 @@
     // 3) release of held items: a credit equal to held exception items of one station (1–4 items)
     const heldOpen = (exceptions || []).map((e) => Object.assign({}, e));
     for (const l of credits) {
-      if (out.has(l.id) || !isSubsidyCredit(l)) continue;
+      if (out.has(l.id) || !isSubsidyCredit(l) || batchNote.has(l.id)) continue; // a batch credit for another station's day is not a release
       const t = cents(l.credit);
       const byStation = {}; for (const e of heldOpen) if (e.date < l.date && !e._released) (byStation[e.station] = byStation[e.station] || []).push(e);
       let hit = null;
