@@ -144,6 +144,61 @@
         paid.set(dc.key, l.id); out.set(l.id, { line: l, status: "manual", key: dc.key, short: diffC / 100, held: e.held, heldSource: e.source, note: dc.note || "", alternatives: 0 });
       } else if (dc.action === "ignore" || dc.action === "notSubsidy") out.set(l.id, { line: l, status: dc.action === "ignore" ? "ignored" : "notSubsidy", note: dc.note || "", held: [], alternatives: 0 });
     }
+    // 1b) LandBank's own batches: credits posted within a few seconds of each other pay the SAME report day,
+    //     one credit per station. Match each batch as a whole to one report day.
+    const batchNote = new Map();
+    if (opts.batch !== false) {
+      const sec = (l) => Date.parse(l.date + "T" + (l.time || "00:00:00") + "Z") / 1000;
+      const subs = credits.filter((l) => !out.has(l.id) && isSubsidyCredit(l) && l.time);
+      const groups = [];
+      for (const l of subs) { const g = groups[groups.length - 1]; if (g && g[0].date === l.date && sec(l) - sec(g[g.length - 1]) <= (opts.batchGap || 3)) g.push(l); else groups.push([l]); }
+      const byDate = new Map(); for (const d of days) { if (!byDate.has(d.date)) byDate.set(d.date, []); byDate.get(d.date).push(d); }
+      const stationsAll = Array.from(new Set(days.map((d) => d.station)));
+      const maxPct = opts.maxBatchShortPct || 0.35;
+      // best one-to-one assignment of a batch's credits to one day's open reports (a credit never exceeds its report)
+      const assign = (g, open) => {
+        let best = { n: 0, exact: 0, short: 0, pairs: [] };
+        const used = new Set(), cur = [];
+        const rec = (i, n, exact, short) => {
+          if (i === g.length) { if (n > best.n || (n === best.n && (exact > best.exact || (exact === best.exact && short < best.short)))) best = { n, exact, short, pairs: cur.slice() }; return; }
+          const t = cents(g[i].credit);
+          for (const d of open) {
+            if (used.has(d.key)) continue;
+            const tot = cents(d.amount), diff = tot - t;
+            if (diff < 0 || diff > tot * maxPct) continue;
+            used.add(d.key); cur.push({ l: g[i], d, diff });
+            rec(i + 1, n + 1, exact + (diff === 0 ? 1 : 0), short + diff);
+            cur.pop(); used.delete(d.key);
+          }
+          rec(i + 1, n, exact, short);
+        };
+        if (g.length <= 8 && open.length <= 10) rec(0, 0, 0, 0);
+        return best;
+      };
+      for (const g of groups) {
+        if (g.length < 2) continue;
+        const bdate = g[0].date; let best = null;
+        for (const [date, ds] of byDate) {
+          const lag = lagDays(date, bdate); if (lag < 1 || lag > opts.maxLag) continue;
+          const open = ds.filter((d) => !paid.has(d.key)); if (!open.length) continue;
+          const a = assign(g, open); if (!a.n) continue;
+          const ok = (a.exact >= 1 && a.n >= Math.min(2, g.length)) || (a.n === g.length && a.pairs.every((p) => p.diff <= cents(p.d.amount) * 0.1));
+          if (!ok) continue;
+          const sc = [a.n, a.exact, -a.short, -lag];
+          const better = !best || sc.some((v, i) => sc.slice(0, i).every((w, j) => w === best.sc[j]) && v > best.sc[i]);
+          if (better) best = { date, a, sc };
+        }
+        if (!best) continue;
+        for (const p of best.a.pairs) {
+          const e = explain(p.d, p.diff);
+          paid.set(p.d.key, p.l.id);
+          out.set(p.l.id, { line: p.l, status: p.diff === 0 ? "exact" : e.tier === 1 ? "shortConfirmed" : e.tier === 2 ? "shortInferred" : "shortBatch", key: p.d.key, short: p.diff / 100, held: e.tier <= 2 ? e.held : [], heldSource: e.tier === 1 ? "exception" : e.tier === 2 ? "inferred" : p.diff ? "batch" : "", alternatives: 0, lag: lagDays(p.d.date, bdate), batchDay: best.date });
+        }
+        const have = new Set(days.filter((d) => d.date === best.date).map((d) => d.station));
+        const missing = stationsAll.filter((s) => !have.has(s));
+        for (const l of g) if (!out.has(l.id)) batchNote.set(l.id, { day: best.date, missing });
+      }
+    }
     // 2) automatic, batch by batch (credits of the same day compete for the same reports)
     const batches = new Map(); for (const l of credits) { if (out.has(l.id) || !isSubsidyCredit(l)) continue; if (!batches.has(l.date)) batches.set(l.date, []); batches.get(l.date).push(l); }
     const review = new Map(); // lineId -> candidate list (tier 3)
@@ -151,8 +206,10 @@
       const cands = [];
       for (const l of cs) {
         const t = cents(l.credit);
+        const bn = batchNote.get(l.id);
         for (const d of days) {
           if (paid.has(d.key)) continue;
+          if (bn && d.date !== bn.day) continue; // part of a batch that pays another day
           const lag = lagDays(d.date, bdate); if (lag < 1 || lag > opts.maxLag) continue;
           const tot = cents(d.amount), diff = tot - t; if (diff < 0 || diff > tot * opts.maxSuggestPct) continue;
           const e = diff > tot * opts.maxShortPct ? { tier: 3, held: [], source: "" } : explain(d, diff);
@@ -200,7 +257,8 @@
     for (const l of credits) {
       if (out.has(l.id)) continue;
       if (!isSubsidyCredit(l)) { out.set(l.id, { line: l, status: "notSubsidy", held: [], alternatives: 0 }); continue; }
-      out.set(l.id, { line: l, status: lastDay && l.date > addDays(lastDay, 3) ? "awaiting" : "unmatched", held: [], alternatives: 0 });
+      const bn = batchNote.get(l.id);
+      out.set(l.id, { line: l, status: lastDay && l.date > addDays(lastDay, 3) ? "awaiting" : "unmatched", held: [], alternatives: 0, batchDay: bn ? bn.day : "", missing: bn ? bn.missing : [] });
     }
     const result = credits.map((l) => out.get(l.id));
     const dayStatus = {};
