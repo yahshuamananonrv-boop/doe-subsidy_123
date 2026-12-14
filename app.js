@@ -2009,10 +2009,10 @@
   }
 
   /* ======================= BANK STATEMENT (System Administrator) ======================= */
-  const BK = { exact: ["Matched exactly", "good"], shortConfirmed: ["Short — on exception report", "good"], shortInferred: ["Short — held items inferred", "warn"], manual: ["Matched by you", "good"], check: ["Matched — check (same amount twice)", "warn"], release: ["Release of held items", "good"], review: ["Needs review", "critical"], unmatched: ["Not matched", "critical"], awaiting: ["Awaiting LandBank report", "neutral"], notSubsidy: ["Not a subsidy credit", "neutral"], ignored: ["Ignored by you", "neutral"] };
+  const BK = { exact: ["Matched exactly", "good"], shortConfirmed: ["Short — on exception report", "good"], shortInferred: ["Short — held items inferred", "warn"], shortBatch: ["Short — matched by LandBank batch", "warn"], manual: ["Matched by you", "good"], check: ["Matched — check (same amount twice)", "warn"], release: ["Release of held items", "good"], review: ["Needs review", "critical"], unmatched: ["Not matched", "critical"], awaiting: ["Awaiting LandBank report", "neutral"], notSubsidy: ["Not a subsidy credit", "neutral"], ignored: ["Ignored by you", "neutral"] };
   const BK_GROUPS = [["", "All"], ["matched", "Matched"], ["short", "Short (held by LandBank)"], ["review", "Needs review"], ["unmatched", "Not matched"], ["awaiting", "Awaiting report"], ["other", "Not subsidy / ignored"]];
-  const bkGroup = (s) => ({ exact: "matched", manual: "matched", release: "matched", shortConfirmed: "short", shortInferred: "short", check: "review", review: "review", unmatched: "unmatched", awaiting: "awaiting", notSubsidy: "other", ignored: "other" }[s] || "");
-  const bkMatched = (r) => !!r.key && ["exact", "shortConfirmed", "shortInferred", "manual"].includes(r.status);
+  const bkGroup = (s) => ({ exact: "matched", manual: "matched", release: "matched", shortConfirmed: "short", shortInferred: "short", shortBatch: "short", check: "review", review: "review", unmatched: "unmatched", awaiting: "awaiting", notSubsidy: "other", ignored: "other" }[s] || "");
+  const bkMatched = (r) => !!r.key && ["exact", "shortConfirmed", "shortInferred", "shortBatch", "manual"].includes(r.status);
   const stName = (code) => { const s = (S.sitesList || []).find((x) => x.code === code); return s ? s.name : stationLabel(code); };
   /** Daily LandBank report totals per station-day, with their transactions (what LandBank reimburses). */
   function bankDays() {
@@ -2033,6 +2033,9 @@
     // days already recorded by hand in Receivables count as posted, so posting never pays a day twice
     res.manualKeys = new Set(S.receipts.filter((r) => r.lbKey && !r.bankLine && !r.void && !r.diffOf).map((r) => r.lbKey));
     res.isPosted = (r) => res.posted.has(r.line.id) || (!!r.key && res.manualKeys.has(r.key));
+    // a credit posted under an earlier match whose day has since changed (e.g. corrected by batch matching)
+    res.postedKey = new Map(); for (const x of S.receipts) if (x.bankLine && x.lbKey && !x.void && !x.diffOf) res.postedKey.set(x.bankLine, x.lbKey);
+    res.repost = (r) => res.posted.has(r.line.id) && res.postedKey.has(r.line.id) && res.postedKey.get(r.line.id) !== (bkMatched(r) ? r.key : "");
     return res;
   }
   async function bulkPut(col, list) {
@@ -2097,6 +2100,21 @@
     });
     $("#bkc-ns", m.el).addEventListener("click", async () => { m.close(); await setBankDecision(l, { action: "notSubsidy", note: $("#bkc-note", m.el).value.trim() }); });
   }
+  async function undoWrongPostings(res) {
+    const list = res.credits.filter(res.repost);
+    const lines = list.map((r) => "<li>" + esc(r.line.date + " " + r.line.time.slice(0, 5)) + " · " + P(r.line.credit) + ": posted to <b>" + esc(stName(res.postedKey.get(r.line.id).split("|")[0]) + " " + res.postedKey.get(r.line.id).split("|")[1]) + "</b>, now matches <b>" + (bkMatched(r) ? esc(stName(r.key.split("|")[0]) + " " + r.key.split("|")[1]) : "no report yet") + "</b></li>").join("");
+    const ok = await confirmBox("Undo " + list.length + " wrong posting(s)?", "<p>These postings will be voided in Receivables (kept in history, not deleted):</p><ul style=\"padding-left:18px\">" + lines + "</ul><p>Afterwards, press <b>Post to Receivables</b> to record them under the correct day.</p>", "Undo postings");
+    if (!ok) return;
+    const ids = new Set(list.map((r) => r.line.id)), now = nowIso();
+    for (const x of S.receipts) {
+      if (!x.bankLine || x.void || !ids.has(x.bankLine)) continue;
+      Object.assign(x, { void: true, voidReason: "Re-matched by LandBank batch timing" + (ok.reason ? ": " + ok.reason : ""), voidTs: now, voidBy: S.me.id || S.me.name || "" });
+      const save = Object.assign({}, x); delete save.id; delete save._k;
+      if (!(await put("receipts", x.id, clean(save)))) return;
+    }
+    await audit("BANK_REPOST_UNDO", "Voided postings of " + list.length + " bank credit(s) that now match a different report day (LandBank batch matching).");
+    toast(list.length + " posting(s) undone. Press Post to Receivables to record them under the correct day.", "ok"); render();
+  }
   async function postBankMatches(res) {
     const todo = res.credits.filter((r) => (bkMatched(r) || r.status === "release") && !res.isPosted(r));
     if (!todo.length) return toast("Nothing new to post.");
@@ -2110,7 +2128,7 @@
       if (r.status === "release") { list.push([uid(), base({ station: r.station, period: (r.held[0] && r.held[0].date || l.date).slice(0, 7), amount: l.credit, remarks: "Release of held transactions: " + r.held.map((h) => (h.invoice || h.ref) + " " + P(h.amount)).join(", ") })]); continue; }
       const d = res.dayBy.get(r.key);
       list.push([uid(), base({ station: d.station, period: d.period, amount: d.amount, lbKey: d.key, lbDate: d.date, override: r.short ? "Short " + P(r.short) : "" })]);
-      if (r.short > 0.004) list.push([uid(), base({ station: d.station, period: d.period, amount: -R.r2(r.short), diffOf: batch, remarks: "Held by LandBank (" + (r.heldSource === "exception" ? "exception report" : r.heldSource === "inferred" ? "inferred from amounts" : "per your note") + "): " + (r.held.length ? r.held.map((h) => (h.invoice || "(no invoice)") + " " + P(h.amount)).join(", ") : (S.bank.decisions[l.id] || {}).note || "unexplained") })]);
+      if (r.short > 0.004) list.push([uid(), base({ station: d.station, period: d.period, amount: -R.r2(r.short), diffOf: batch, remarks: "Held by LandBank (" + (r.heldSource === "exception" ? "exception report" : r.heldSource === "inferred" ? "inferred from amounts" : r.heldSource === "batch" ? "matched by LandBank batch; transactions not identified" : "per your note") + "): " + (r.held.length ? r.held.map((h) => (h.invoice || "(no invoice)") + " " + P(h.amount)).join(", ") : (S.bank.decisions[l.id] || {}).note || "unexplained") })]);
     }
     for (let i = 0; i < list.length; i += 200) { if (!(await bulkPut("receipts", list.slice(i, i + 200)))) return; }
     for (const [id, doc] of list) S.receipts.push(Object.assign({ id }, doc));
@@ -2147,6 +2165,7 @@
         '<div class="card kpi"><div class="lb">Needs review</div><div class="v">' + N(cnt("review") + cnt("unmatched")) + '</div><div class="s">' + P(R.r2(amt("review") + amt("unmatched"))) + "</div></div>" +
         '<div class="card kpi"><div class="lb">Awaiting LandBank report</div><div class="v">' + N(cnt("awaiting")) + '</div><div class="s">' + P(amt("awaiting")) + " · after " + (res.lastDay || "—") + "</div></div>" +
         '<div class="card kpi"><div class="lb">Statement balance check</div><div class="v">' + (breaks.length ? breaks.length + " gap(s)" : "OK") + '</div><div class="s">' + (breaks.length ? "Lines may be missing — upload the full statement" : "Every line follows from the one before") + "</div></div></div>" +
+      (res.credits.some(res.repost) ? '<div class="banner err fx"><span><b>' + res.credits.filter(res.repost).length + " credit(s) were posted to Receivables under a day they don't pay.</b> Matching now follows LandBank's batches (credits sent together pay the same report day), which corrected them. Undo those postings, then post again.</span><span class=\"spacer\"></span><button class=\"btn sm\" id=\"bk-repost\">Undo wrong postings</button></div>" : "") +
       '<div class="card gap16"><div class="hd" style="flex-wrap:wrap;gap:8px"><div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;width:100%"><label class="small muted">Date <select id="bk-dk"><option value="credit"' + (F.dk !== "report" ? " selected" : "") + '>Credit date</option><option value="report"' + (F.dk === "report" ? " selected" : "") + '>Report day</option></select> <input type="date" id="bk-from" value="' + esc(F.from || "") + '"> – <input type="date" id="bk-to" value="' + esc(F.to || "") + '"></label>' +
         '<input type="search" id="bk-inv" placeholder="Invoice no." value="' + esc(F.inv || "") + '" style="width:150px"><input type="search" id="bk-amt" placeholder="Amount (₱)" inputmode="decimal" value="' + esc(F.amt || "") + '" style="width:140px">' +
         (anyF ? '<button class="btn sm ghost" id="bk-clr">Clear</button><span class="small muted">' + N(list.length) + " credit(s) found</span>" : "") + '</div><div class="tabs" style="margin:0">' + BK_GROUPS.map(([g, t]) => '<button data-bg="' + g + '" class="' + (F.g === g ? "on" : "") + '">' + esc(t) + (g ? " (" + cnt(g) + ")" : "") + "</button>").join("") + '</div><span class="grow"></span>' +
@@ -2154,8 +2173,8 @@
       '<div class="bd flush"><div class="tbl-wrap" style="max-height:62vh"><table class="t"><thead><tr><th>Credit date</th><th class="n">Credit</th><th>Result</th><th>Station</th><th>Report day</th><th class="n">Report total</th><th class="n">Short</th><th>Held transactions / note</th><th></th></tr></thead><tbody>' +
       (list.length ? list.slice(F.page * PG, F.page * PG + PG).map((r) => {
         const k = r.key || r.suggest || "", d = k ? res.dayBy.get(k) : null, posted = res.isPosted(r), byHand = posted && !res.posted.has(r.line.id);
-        const note = r.status === "release" ? "Pays held: " + r.held.map((h) => (h.invoice || h.ref) + " " + P(h.amount)).join(", ") : r.held.length ? r.held.map((h) => (h.invoice || "(no invoice)") + " " + P(h.amount)).join(", ") + " · inferred from amounts" : r.status === "review" ? "Suggested: " + (d ? stName(d.station) + " " + d.date : "") + (r.alternatives ? " (" + r.alternatives + " other possible)" : "") : r.status === "awaiting" ? "Pays a day after the latest uploaded LandBank report" : r.status === "unmatched" ? "No daily LandBank report fits — is a report missing?" : r.status === "notSubsidy" || r.status === "ignored" ? esc(r.line.desc) : (S.bank.decisions[r.line.id] || {}).note || "";
-        return '<tr><td class="small" style="white-space:nowrap">' + esc(r.line.date) + " " + esc(r.line.time.slice(0, 5)) + '</td><td class="n">' + P(r.line.credit) + "</td><td>" + chipB(r.status) + (posted ? ' <span class="tag" title="' + (byHand ? "This report day was already recorded by hand in Receivables" : "Recorded in Receivables") + '">' + (byHand ? "recorded by hand" : "posted") + "</span>" : "") + '</td><td class="small">' + (d ? esc(stName(d.station)) : r.station ? esc(stName(r.station)) : "") + '</td><td style="white-space:nowrap">' + (d ? esc(d.date) : "") + '</td><td class="n">' + (d ? P(d.amount) : "") + '</td><td class="n">' + (r.short > 0.004 ? P(r.short) : "") + '</td><td class="small">' + esc(note) + '</td><td class="row" style="flex-wrap:nowrap">' +
+        const note = r.status === "release" ? "Pays held: " + r.held.map((h) => (h.invoice || h.ref) + " " + P(h.amount)).join(", ") : r.held.length ? r.held.map((h) => (h.invoice || "(no invoice)") + " " + P(h.amount)).join(", ") + " · inferred from amounts" : r.status === "review" ? "Suggested: " + (d ? stName(d.station) + " " + d.date : "") + (r.alternatives ? " (" + r.alternatives + " other possible)" : "") : r.status === "awaiting" ? "Pays a day after the latest uploaded LandBank report" : r.status === "unmatched" ? (r.batchDay && r.missing && r.missing.length ? "Paid in the same LandBank batch as the other stations' " + r.batchDay + " — no LandBank report uploaded for " + r.missing.map(stName).join(", ") + " " + r.batchDay : "No daily LandBank report fits — is a report missing?") : r.status === "shortBatch" ? "Same LandBank batch as the other stations' " + (r.batchDay || "") + " payments; held transactions not identified — upload the Exception Batch Report to confirm" : r.status === "notSubsidy" || r.status === "ignored" ? esc(r.line.desc) : (S.bank.decisions[r.line.id] || {}).note || "";
+        return '<tr><td class="small" style="white-space:nowrap">' + esc(r.line.date) + " " + esc(r.line.time.slice(0, 5)) + '</td><td class="n">' + P(r.line.credit) + "</td><td>" + chipB(r.status) + (posted ? (res.repost(r) ? ' <span class="chip warn" title="Posted to Receivables under ' + esc(res.postedKey.get(r.line.id)) + ', but it now matches a different day">posted to ' + esc(stName(res.postedKey.get(r.line.id).split("|")[0]) + " " + res.postedKey.get(r.line.id).split("|")[1]) + " · needs re-posting</span>" : ' <span class="tag" title="' + (byHand ? "This report day was already recorded by hand in Receivables" : "Recorded in Receivables") + '">' + (byHand ? "recorded by hand" : "posted") + "</span>") : "") + '</td><td class="small">' + (d ? esc(stName(d.station)) : r.station ? esc(stName(r.station)) : "") + '</td><td style="white-space:nowrap">' + (d ? esc(d.date) : "") + '</td><td class="n">' + (d ? P(d.amount) : "") + '</td><td class="n">' + (r.short > 0.004 ? P(r.short) : "") + '</td><td class="small">' + esc(note) + '</td><td class="row" style="flex-wrap:nowrap">' +
           (posted ? "" : (r.status === "review" || r.status === "check" ? '<button class="btn sm primary" data-bka="' + r.line.id + '">Accept</button>' : "") + '<button class="btn sm" data-bkc="' + r.line.id + '">' + (r.key ? "Change" : "Match…") + "</button>" + (S.bank.decisions[r.line.id] ? '<button class="btn sm ghost" data-bkr="' + r.line.id + '" title="Back to automatic matching">Reset</button>' : "")) + "</td></tr>";
       }).join("") : '<tr><td colspan="9"><div class="empty small">No credits in this view.</div></td></tr>') + "</tbody></table></div>" +
       (pages > 1 ? '<div class="row" style="padding:8px 12px;gap:8px"><button class="btn sm" id="bk-prev"' + (F.page ? "" : " disabled") + ">Previous</button><span class=\"small muted\">Page " + (F.page + 1) + " of " + pages + " · " + N(list.length) + ' credits</span><button class="btn sm" id="bk-next"' + (F.page < pages - 1 ? "" : " disabled") + ">Next</button></div>" : "") + "</div></div>" +
@@ -2175,6 +2194,7 @@
     $$("[data-bkc]", el).forEach((b) => b.addEventListener("click", () => bankChoose(byId(b.dataset.bkc), res)));
     $$("[data-bkr]", el).forEach((b) => b.addEventListener("click", () => setBankDecision(byId(b.dataset.bkr).line, { action: "auto" })));
     const pb = $("#bk-post", el); if (pb) pb.addEventListener("click", () => postBankMatches(res));
+    const rp = $("#bk-repost", el); if (rp) rp.addEventListener("click", () => undoWrongPostings(res));
     const pv = $("#bk-prev", el); if (pv) pv.addEventListener("click", () => { F.page--; render(); });
     const nx = $("#bk-next", el); if (nx) nx.addEventListener("click", () => { F.page++; render(); });
     $("#bk-xl", el).addEventListener("click", async () => {
